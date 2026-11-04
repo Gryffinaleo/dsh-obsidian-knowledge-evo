@@ -18,10 +18,35 @@ DeepSeek Harness Desktop 插件，一个包两个子系统：
 02Literature/Supplementary/Supplementary - 01 - <作者> - <年> - <标题>.md   其余 PDF 解析结果
 02Literature/Supplementary/Supplementary - 02 - <作者> - <年> - <标题>.xlsx 其余文本类文件（只复制）
 03Reference/library.bib                 Better BibTeX 自动导出（只读）
+04Embedded-vector/<模型>-<维度>/         向量索引（metajson/chunks.jsonl/vectors.npy/notes.json）
 .dsh/                                   草稿、缓存、日志、状态（Obsidian 不显示）
 ```
 
 不使用 `_assets`、`_parsed`、`_drafts` 一类下划线辅助目录：草稿留在 `.dsh/runtime/library/drafts/`，图片统一进 `figures/`。
+
+## 同步触发与暂停
+
+- **事件驱动，不设定时器**：监听 Zotero 数据目录的 `zotero.sqlite-wal` / `zotero.sqlite` / `storage/` 文件事件（防抖 5 s），事件到达才跑一次增量同步；数据本身仍只经 `ctx.zotero` 读取，绝不解析 SQLite 文件。
+- 插件加载后做**一次**启动补跑（不是周期任务），之后只在事件或手动 `lit_sync` 时工作。
+- `lit_pause` / `lit_resume`（UI 与工具各一份）可随时暂停/恢复；暂停期间只累计待处理事件计数，恢复时一次性排空；状态持久化在 `state.json`，重启后保持。
+
+## 模型选择
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `ocrModel` | `deepseek-ocr:latest` | 视觉模型，逐页 OCR 与公式 LaTeX；候选项来自 Ollama `/api/tags` 中 `capabilities` 含 `vision` 的模型 |
+| `embedModel` | `bge-m3:latest` | 嵌入模型；候选项为 `capabilities` 含 `embedding` 的模型，维度从网关返回自动识别 |
+| `layoutModelPath` | `~/.cache/doclayout/doclayout_yolo_docstructbench_imgsz1024.pt` | DocLayout-YOLO 权重，可换成其他 YOLO 版面模型 |
+| `ollamaBaseUrl` | `http://127.0.0.1:11434` | 允许指向别的 Ollama 实例 |
+| `pythonExe` | 探测到的解释器 | 需要 pymupdf / pymupdf-layout / doclayout_yolo |
+
+更换 `embedModel` 或切块版本 → 自动落到新的 `04Embedded-vector/<模型>-<维度>/` 目录（旧索引保留，可回退）；更换 `ocrModel` → 页级缓存键含模型名，互不干扰。
+
+## 地址自动发现
+
+- Zotero 数据目录：读 `<APPDATA>/Zotero/Zotero/Profiles/*/prefs.js` 的 `extensions.zotero.dataDir`（需 `useDataDir=true`），否则 `<HOME>/Zotero`。
+- Obsidian 库：读 `<APPDATA>/obsidian/obsidian.json`，优先 `open:true` 的库；单库时直接用；多库且都未打开则报歧义，由用户指定。
+- 两处都可被配置项覆盖。本机实测：Zotero → `E:\Zotero-Database\Papers`（sqlite 与 storage 均存在），Obsidian → `E:\Obsidian-Database`。
 
 ## 命名规则（library）
 
