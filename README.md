@@ -65,6 +65,49 @@ DeepSeek Harness Desktop 插件，一个包两个子系统：
 
 **已补齐**：扫描页改用 **DocLayout-YOLO**（`doclayout_yolo` + torch CPU，权重 `doclayout_yolo_docstructbench_imgsz1024.pt`，约 40 MB）在整页栅格上做版面检测，按 `figure` / `table` / `isolate_formula` 区域裁剪；这一步不再依赖 `pymupdf.layout`（它对纯图像页返回 0 块，仅适用于文字块级排序）。OCR 文本由本地视觉模型（deepseek-ocr / olmocr2）逐页提供，不使用任何云端解析服务。
 
+## 解析与向量化（library）
+
+一条 PDF 走三步，每步都能单独跑、单独重跑：
+
+| 步骤 | 脚本 | 做什么 |
+|---|---|---|
+| 取证 | `py/doc_extract.py` | 逐页取文本层；低于 40 字符的页交给本地视觉模型 OCR。OCR 结果按 `(PDF sha1, 页号, 模型, 提示词, DPI)` 缓存，中断可续跑，换模型不丢旧活 |
+| 分块 | `py/chunk.py` | 页内分块**永不跨页**（引用页码才准）；先删页眉页脚（跨页高频短行）、拼回断行、识别章节标题，标题作为独立元数据前缀嵌入 |
+| 嵌入 | `py/embed.py` | 调 Ollama `/api/embed` 批量嵌入，L2 归一化后写入 `04Embedded-vector/<模型>-<维度>/`，`vectors.f32` 原始 float32 可直接续写/原地覆盖 |
+| 检索 | `py/search.py` | 余弦相似度 + 少量字面命中加成（专有名词、模型名、DOI 命中才该赢），输出带引文行的片段 |
+
+索引目录布局（在库内，可随库迁移，删掉可重建）：
+
+```
+04Embedded-vector/
+    docs.jsonl                    条目清单：docId/PDF/笔记/citekey/指纹
+    bge-m3-latest-1024/
+        meta.json                 模型、维度、块数、时间戳
+        chunks.jsonl              每块一行，行序 == 向量行序
+        vectors.f32               float32 原始字节，L2 归一化
+```
+
+- **增量**：`docs.jsonl` 记 PDF 的 `size+mtime` 与内容指纹，没变就整篇跳过，连哈希都不算；同一篇内容真变了则 `--replace-doc` 先删旧行再写，不留孤儿向量。
+- **换模型**：新开一个 `<模型>-<维度>/` 目录，旧索引原样保留可回退。
+- **引用形态**：`[[02Literature/…笔记]] · p.12 · [@citekey]`；citekey 来自 Better BibTeX 写进条目 `extra` 的 `Citation Key`，还没建立镜像时退化为 PDF 名。
+- **无界面重建**：`scripts/build-index.mjs` 只走文件系统发现 `storage/<附件键>/`，不读 `zotero.sqlite`，用于首次建库或换模型后重建。
+
+## 文献工具与命令
+
+| 工具 | 作用 |
+|---|---|
+| `lit_search` | 本地向量检索，返回可直接引用的片段 |
+| `lit_index` | 增量建索引（可 `only` 指定若干篇、`force` 强制重跑） |
+| `lit_sync` | 按 Zotero 现状刷新镜像（主笔记 / 图片 / 补充材料），随后自动补索引 |
+| `lit_pause` / `lit_resume` | 暂停/恢复自动更新；暂停期间只累计变更，恢复时一次排空 |
+| `lit_models` | 列出本机 Ollama 的视觉模型与嵌入模型，供配置卡选择 |
+| `lit_doctor` | 自检 python / Ollama / 模型 / 索引 / 运行时目录 / 版面权重 |
+| `lit_status` | 暂停状态、索引规模、待 OCR 页数、触发方式 |
+
+对应命令：`/lit status|sync|index|search <词>|models|doctor|pause|resume`。
+
+补两条边界：文献同步依赖 dsh-zotero 的 **library 组件**（`ctx.zoteroLibrary`）读取条目元数据；该组件未启用时，索引与检索照常工作，只有镜像同步会明确提示去启用。镜像同步只在笔记里的 `<!-- ls:begin -->` … `<!-- ls:end -->` 受管区块内改写内容，区块之外你写的东西永远不会被动；删除一律进 `.trash/`。
+
 ## govern 功能
 
 - 监听 `00Projects/<项目>/日志/*.md`

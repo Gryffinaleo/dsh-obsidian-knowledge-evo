@@ -23,6 +23,21 @@
 - 整页栅格仅在检测不到区域时兜底，并附原页回链。
 - 不含任何云端解析依赖（MinerU 已从本机移除）。
 
+### 索引与检索（新增）
+- 取证 `py/doc_extract.py`：文本层优先，低于阈值页走本地 Ollama 视觉模型；OCR 按 `(PDF sha1, 页号, 模型, 提示词, DPI)` 页级缓存，可续跑、换模型不丢旧结果；即使 `--no-ocr` 也记录 `needsOcr` 页数，便于事后只补缺文本的文献。
+- 分块 `py/chunk.py`：页内分块不跨页；删页眉页脚、拼回断行、识别章节标题并把标题作为独立元数据（嵌入时前置），不重复计入正文。
+- 嵌入 `py/embed.py`：批量调 `/api/embed`，L2 归一化写 `vectors.f32`；按分块 id 原地覆盖、`--replace-doc` 清扫旧行，中断可续跑。
+- 检索 `py/search.py`：余弦 + 字面命中加成，输出 `[[笔记]] · p.N · [@citekey]` 引文行；`docs.jsonl` 缺 citekey 时自动退化。
+- 无界面重建 `scripts/build-index.mjs`：只走文件系统发现 `storage/<附件键>/`，不读 `zotero.sqlite`。
+
+### 事件驱动同步（新增）
+- `src/library/watch.ts`：监听 Zotero 数据目录（`zotero.sqlite`/`-wal`/`-shm` 与 `storage/`），5 s 防抖；**不设任何周期定时器**，插件加载后只补跑一次（可配置关闭）。
+- `src/library/state.ts`：暂停/恢复状态与条目镜像清单，原子写，损坏或版本不符时退回默认状态。
+- `src/library/sync.ts`：主笔记只改写 `<!-- ls:begin -->` … `<!-- ls:end -->` 受管区块，区块外内容不动；改名走原位 rename，删除进 `.trash/`。
+- `src/library/controller.ts`：`lit_search`/`lit_index`/`lit_sync`/`lit_pause`/`lit_resume`/`lit_models`/`lit_doctor`/`lit_status` 工具与 `/lit` 命令，同一时刻只允许一个任务。
+- 配置卡（`Config`）：`ocrModel`、`embedModel`、`ollamaBaseUrl`、`pythonExe`、`layoutModelPath`、`zoteroDataDir`、`vaultPath`、`ocrDpi`、`ocrEnabled`、`chunkChars`、`embedBatch`、`debounceMs`、`autoSyncOnStart`。不 import schemastery：本插件以本地目录链接方式安装，第三方依赖会按真实路径解析而失败，故按 Standard Schema 手写描述符。
+- 文献镜像读取元数据依赖 dsh-zotero 的 **library 组件**（`ctx.zoteroLibrary`），作为可选依赖处理：组件未启用时索引与检索照常工作，只有 `lit_sync` 报出需要启用。
+
 ## 1.0.0 — 首个公开版本（2026-10-08）
 
 - 监听项目日志，使用模型提取长期知识候选，并根据语义判断新建、补充、重写或不处理。
