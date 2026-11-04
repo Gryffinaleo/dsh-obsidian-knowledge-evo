@@ -66,6 +66,8 @@ test('补充件命名：缺项自动省略分隔符', () => {
 test('图片命名与路径：无下划线辅助目录', () => {
   assert.equal(figureName(12, 1), 'p012-fig01.png')
   assert.equal(figureName(7, 12), 'p007-fig12.png')
+  assert.equal(figureName(7, 1, 'table'), 'p007-tab01.png')
+  assert.equal(figureName(7, 2, 'formula'), 'p007-eq02.png')
   assert.equal(figurePath({ zone: 'knowledge', noteStem: '钱 - 1980 - 工程控制论(上)', file: 'p012-fig01.png' }),
     '01Knowledge/figures/钱 - 1980 - 工程控制论(上)/p012-fig01.png')
   assert.equal(figurePath({ zone: 'literature', noteStem: 'A - 2001 - T', file: 'p003-fig02.png' }),

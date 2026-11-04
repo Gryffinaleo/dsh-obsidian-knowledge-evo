@@ -38,7 +38,7 @@ DeepSeek Harness Desktop 插件，一个包两个子系统：
 | 数字页（有文本层） | `page.get_image_info(hashes=True)` + `doc.extract_image` | 原生像素 + 精确版面框，图注取自版面 `caption` 块，一对一配对 |
 | 扫描页（整页栅格） | 整页渲染兜底 | 每页一张整页图 + `> 原页：[[<PDF>#page=N]]` 回链 |
 
-**已知限制**：扫描页的**图内分割**目前没有本地方案——`pymupdf.layout`（DocLayout-YOLO ONNX）对纯图像页返回 0 个块，本机视觉模型（deepseek-ocr / olmocr2）也不返回 bounding box。要真正切出书里的插图，需要再引入一个整页版面检测模型（如 PP-DocLayout / DocLayout-YOLO 的 onnxruntime 版），或对这些文件回退云端 MinerU。详见 CHANGELOG「已知限制」。
+**已补齐**：扫描页改用 **DocLayout-YOLO**（`doclayout_yolo` + torch CPU，权重 `doclayout_yolo_docstructbench_imgsz1024.pt`，约 40 MB）在整页栅格上做版面检测，按 `figure` / `table` / `isolate_formula` 区域裁剪；这一步不再依赖 `pymupdf.layout`（它对纯图像页返回 0 块，仅适用于文字块级排序）。OCR 文本由本地视觉模型（deepseek-ocr / olmocr2）逐页提供，不使用任何云端解析服务。
 
 ## govern 功能
 

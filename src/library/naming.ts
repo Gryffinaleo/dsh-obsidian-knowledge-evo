@@ -143,11 +143,15 @@ export function supplementaryName({ author, year, title, num, ext }) {
   return parts.join(' - ') + (ext || '')
 }
 
-/** 图片文件名：`p012-fig01.png`。 */
-export function figureName(page, index, ext = '.png') {
+/** 图片文件名前缀：图 / 表 / 公式。 */
+export const FIGURE_KIND_PREFIX = Object.freeze({ figure: 'fig', table: 'tab', formula: 'eq' })
+
+/** 图片文件名：`p012-fig01.png`（表格 `p012-tab01.png`，公式 `p012-eq01.png`）。 */
+export function figureName(page, index, kind = 'figure', ext = '.png') {
   const p = String(Math.max(1, Number(page) || 1)).padStart(3, '0')
   const i = String(Math.max(1, Number(index) || 1)).padStart(2, '0')
-  return 'p' + p + '-fig' + i + ext
+  const prefix = FIGURE_KIND_PREFIX[kind] ?? FIGURE_KIND_PREFIX.figure
+  return 'p' + p + '-' + prefix + i + ext
 }
 
 /**

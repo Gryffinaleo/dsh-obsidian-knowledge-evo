@@ -1,32 +1,35 @@
 #!/usr/bin/env python
-"""Figure extraction for the library pipeline.
+"""Figure / table extraction for the library pipeline.
 
-Two sources, in priority order:
+Three sources, tried in this order per page:
 
 1. `embedded` — images actually placed on the page (digital-born PDFs). The
-   placement box and the original pixel data both come from PyMuPDF, so the
-   crop is lossless and its position is exact. Verified on this library:
-   a two-figure page reports two boxes, e.g. (100, 87, 512, 358) at 1379x906.
-2. `page` — whole-page raster fallback. Scanned books carry exactly one
-   full-page image per page, so there is nothing to cut out locally: the page
-   itself is saved and the note links back to the original PDF page. This is
-   the documented degradation, not a figure.
+   placement box and the original pixels both come from PyMuPDF, so the crop is
+   lossless and its position is exact. Verified on this library: a two-figure
+   page reports two boxes, e.g. (100, 87, 512, 358) at 1379x906.
+2. `layout` — **scanned pages**: the page is one full-page raster, so the only
+   way to find figures is to analyse the rendered page. DocLayout-YOLO
+   (`doclayout_yolo`, torch CPU) reports `figure` / `table` / `isolate_formula`
+   regions in image pixels; each region is cropped from the rendered page.
+   Measured on this machine: 0.85-2.3 s/page at imgsz=1024, CPU only.
+3. `page` — whole-page raster, used only when the page yields nothing and
+   `--fallback-page` is passed (the note then links back to the PDF page).
 
-Captions are attached when `pymupdf.layout` is available: the layout model
-reports `caption` blocks next to the picture, and the text inside that block is
-taken verbatim. No caption is ever invented.
+Captions on digital pages come from `pymupdf.layout` caption blocks (verbatim,
+one-to-one); on scanned pages there is no text layer, so the caption is left
+empty until OCR text is merged — nothing is ever invented.
 
 Usage:
-  python figures.py --pdf <file> --out-dir <abs figures dir> --pages 6-7 \
-      [--dpi 150] [--fallback-page] [--min-area-ratio 0.02] [--json]
+  python figures.py --pdf <file> --out-dir <abs dir> --pages 6-7 \
+      [--layout-model <doclayout .pt>] [--dpi 150] [--fallback-page]
 
-Prints JSON: {"figures": [{"page":6,"index":1,"file":"p006-fig01.png",
-"source":"embedded","bbox":[...],"width":1379,"height":906,"caption":"图1 ..."}]}
+Prints UTF-8 JSON:
+  {"figures": [{"page":6,"index":1,"file":"p006-fig01.png","source":"embedded",
+   "kind":"figure","bbox":[...],"width":1379,"height":906,"caption":"图1 ...","conf":null}]}
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -35,6 +38,9 @@ MIN_SIDE_PX = 64
 PAGE_COVER_RATIO = 0.9
 CAPTION_GAP = 40.0
 CAPTION_OVERLAP = 0.3
+LAYOUT_CONF = 0.25
+LAYOUT_CLASSES = {"figure": "fig", "table": "tab", "isolate_formula": "eq"}
+KIND_OF_PREFIX = {"fig": "figure", "tab": "table", "eq": "formula"}
 
 try:
     import pymupdf
@@ -42,28 +48,39 @@ except ImportError:  # pragma: no cover
     print(json.dumps({"ok": False, "error": "pymupdf 未安装：pip install pymupdf"}))
     raise SystemExit(2)
 
+_LAYOUT_MODEL = None
 
-def _layout_rows(page):
-    """Layout blocks for one page, or None when the layout extra is absent."""
+
+def _layout_model(path):
+    """Load DocLayout-YOLO once per process; falsy when unavailable."""
+    global _LAYOUT_MODEL
+    if _LAYOUT_MODEL is not None:
+        return _LAYOUT_MODEL
+    try:
+        from doclayout_yolo import YOLOv10
+
+        _LAYOUT_MODEL = YOLOv10(path)
+    except Exception as exc:  # pragma: no cover - dependency may be absent
+        print("layout model unavailable: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        _LAYOUT_MODEL = False
+    return _LAYOUT_MODEL
+
+
+def _page_text_blocks(page):
+    """Text-block layout rows (used only for caption lookup on digital pages)."""
     try:
         import pymupdf.layout  # noqa: F401
 
         pymupdf.layout.activate()
         from pymupdf.layout import DocumentLayoutAnalyzer
 
-        model = DocumentLayoutAnalyzer.get_model()
-        return list(model.predict(page))
+        return list(DocumentLayoutAnalyzer.get_model().predict(page))
     except Exception:
         return None
 
 
 def _captions(rows, page, box, used, page_no):
-    """Caption text that belongs to `box`: the nearest unused caption block.
-
-    A page often carries several captions; picking the first one within range
-    hands the same caption to every figure, so candidates are ranked by signed
-    gap (below before above), then by distance, and each caption is consumed.
-    """
+    """Caption text that belongs to `box`: the nearest unused caption block."""
     if not rows:
         return ""
     x0, y0, x1, y1 = box
@@ -99,79 +116,15 @@ def _captions(rows, page, box, used, page_no):
     return text
 
 
-def _figure_name(page_no: int, index: int, ext: str) -> str:
-    return "p%03d-fig%02d%s" % (page_no, index, ext)
+def figure_name(page_no, index, kind_prefix="fig", ext=".png"):
+    return "p%03d-%s%02d%s" % (page_no, kind_prefix, index, ext)
 
 
-def _page_name(page_no: int, ext: str) -> str:
+def page_name(page_no, ext=".png"):
     return "p%03d-page%s" % (page_no, ext)
 
 
-def extract(path: str, out_dir: str, pages: list[int], dpi: int, fallback_page: bool, min_area_ratio: float) -> dict:
-    doc = pymupdf.open(path)
-    os.makedirs(out_dir, exist_ok=True)
-    figures: list[dict] = []
-    seen_digests: set[str] = set()
-    for page_no in pages:
-        page = doc[page_no - 1]
-        page_area = float(page.rect.width * page.rect.height) or 1.0
-        rows = _layout_rows(page)
-        infos = sorted(page.get_image_info(hashes=True), key=lambda i: (i["bbox"][1], i["bbox"][0]))
-        index = 0
-        used_captions: set = set()
-        for info in infos:
-            x0, y0, x1, y1 = info["bbox"]
-            box_area = float((x1 - x0) * (y1 - y0))
-            if box_area / page_area >= PAGE_COVER_RATIO:
-                continue
-            if box_area / page_area < min_area_ratio:
-                continue
-            if min(info.get("width", 0), info.get("height", 0)) < MIN_SIDE_PX:
-                continue
-            digest = str(info.get("digest") or "")
-            if digest and digest in seen_digests:
-                continue
-            index += 1
-            data, ext = _image_bytes(doc, page, info)
-            if not data:
-                index -= 1
-                continue
-            if digest:
-                seen_digests.add(digest)
-            name = _figure_name(page_no, index, ext)
-            with open(os.path.join(out_dir, name), "wb") as fh:
-                fh.write(data)
-            figures.append({
-                "page": page_no,
-                "index": index,
-                "file": name,
-                "source": "embedded",
-                "bbox": [round(v, 1) for v in info["bbox"]],
-                "width": info.get("width"),
-                "height": info.get("height"),
-                "caption": _captions(rows, page, info["bbox"], used_captions, page_no),
-            })
-        if index == 0 and fallback_page:
-            clip = pymupdf.Rect(page.rect)
-            pix = page.get_pixmap(dpi=dpi, clip=clip)
-            name = _page_name(page_no, ".png")
-            with open(os.path.join(out_dir, name), "wb") as fh:
-                fh.write(pix.tobytes("png"))
-            figures.append({
-                "page": page_no,
-                "index": 0,
-                "file": name,
-                "source": "page",
-                "bbox": [round(v, 1) for v in page.rect],
-                "width": pix.width,
-                "height": pix.height,
-                "caption": "",
-            })
-    doc.close()
-    return {"ok": True, "pdf": path, "outDir": out_dir, "figures": figures}
-
-
-def _image_bytes(doc, page, info) -> tuple[bytes, str]:
+def _image_bytes(doc, page, info):
     """Original pixels when the image object is readable, else a clipped render."""
     xref = int(info.get("xref") or 0)
     if xref > 0:
@@ -190,8 +143,135 @@ def _image_bytes(doc, page, info) -> tuple[bytes, str]:
         return b"", ".png"
 
 
-def parse_pages(spec: str, total: int) -> list[int]:
-    out: list[int] = []
+def _embedded(doc, page, out_dir, rows, used, page_no, min_area_ratio):
+    figures = []
+    page_area = float(page.rect.width * page.rect.height) or 1.0
+    infos = sorted(page.get_image_info(hashes=True), key=lambda i: (i["bbox"][1], i["bbox"][0]))
+    seen = set()
+    index = 0
+    for info in infos:
+        x0, y0, x1, y1 = info["bbox"]
+        area = float((x1 - x0) * (y1 - y0))
+        if area / page_area >= PAGE_COVER_RATIO or area / page_area < min_area_ratio:
+            continue
+        if min(info.get("width", 0), info.get("height", 0)) < MIN_SIDE_PX:
+            continue
+        digest = str(info.get("digest") or "")
+        if digest and digest in seen:
+            continue
+        data, ext = _image_bytes(doc, page, info)
+        if not data:
+            continue
+        index += 1
+        name = figure_name(page_no, index, "fig", ext)
+        with open(os.path.join(out_dir, name), "wb") as fh:
+            fh.write(data)
+        if digest:
+            seen.add(digest)
+        figures.append({
+            "page": page_no,
+            "index": index,
+            "file": name,
+            "source": "embedded",
+            "kind": "figure",
+            "bbox": [round(v, 1) for v in info["bbox"]],
+            "width": info.get("width"),
+            "height": info.get("height"),
+            "caption": _captions(rows, page, info["bbox"], used, page_no),
+            "conf": None,
+        })
+    return figures
+
+
+def _by_layout(page, out_dir, weights, page_no, dpi):
+    """Crop figure/table/formula regions detected on the rendered page."""
+    model = _layout_model(weights)
+    if not model:
+        return []
+    pix = page.get_pixmap(dpi=dpi)
+    png = os.path.join(out_dir, "_page_%03d.png" % page_no)
+    pix.save(png)
+    try:
+        result = model.predict(png, imgsz=1024, conf=LAYOUT_CONF, device="cpu", verbose=False)[0]
+    except Exception as exc:  # pragma: no cover
+        print("layout predict failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return []
+    finally:
+        try:
+            os.remove(png)
+        except OSError:
+            pass
+    scale = page.rect.width / float(pix.width or 1)
+    figures = []
+    counters = {}
+    boxes = sorted(result.boxes, key=lambda b: (float(b.xyxy[0][1]), float(b.xyxy[0][0])))
+    for box in boxes:
+        label = result.names.get(int(box.cls[0]), str(int(box.cls[0])))
+        prefix = LAYOUT_CLASSES.get(label)
+        if prefix is None:
+            continue
+        x0, y0, x1, y1 = [float(v) for v in box.xyxy[0]]
+        clip = pymupdf.Rect(x0 * scale, y0 * scale, x1 * scale, y1 * scale) & page.rect
+        if clip.is_empty or clip.width < 8 or clip.height < 8:
+            continue
+        counters[prefix] = counters.get(prefix, 0) + 1
+        name = figure_name(page_no, counters[prefix], prefix, ".png")
+        crop = page.get_pixmap(clip=clip, dpi=dpi)
+        with open(os.path.join(out_dir, name), "wb") as fh:
+            fh.write(crop.tobytes("png"))
+        figures.append({
+            "page": page_no,
+            "index": counters[prefix],
+            "file": name,
+            "source": "layout",
+            "kind": KIND_OF_PREFIX[prefix],
+            "bbox": [round(v, 1) for v in (clip.x0, clip.y0, clip.x1, clip.y1)],
+            "width": crop.width,
+            "height": crop.height,
+            "caption": "",
+            "conf": round(float(box.conf[0]), 3),
+        })
+    return figures
+
+
+def extract(path, out_dir, pages, dpi, fallback_page, min_area_ratio, layout_weights):
+    doc = pymupdf.open(path)
+    os.makedirs(out_dir, exist_ok=True)
+    out = []
+    for page_no in pages:
+        page = doc[page_no - 1]
+        scanned = len((page.get_text("text") or "").strip()) < 40
+        rows = None if scanned else _page_text_blocks(page)
+        used = set()
+        found = [] if scanned else _embedded(doc, page, out_dir, rows, used, page_no, min_area_ratio)
+        if not found and layout_weights:
+            found = _by_layout(page, out_dir, layout_weights, page_no, dpi)
+        if not found and fallback_page:
+            pix = page.get_pixmap(dpi=dpi, clip=pymupdf.Rect(page.rect))
+            name = page_name(page_no, ".png")
+            with open(os.path.join(out_dir, name), "wb") as fh:
+                fh.write(pix.tobytes("png"))
+            found = [{
+                "page": page_no,
+                "index": 0,
+                "file": name,
+                "source": "page",
+                "kind": "page",
+                "bbox": [round(v, 1) for v in page.rect],
+                "width": pix.width,
+                "height": pix.height,
+                "caption": "",
+                "conf": None,
+            }]
+        out.extend(found)
+    doc.close()
+    return {"ok": True, "pdf": path, "outDir": out_dir, "figures": out}
+
+
+def parse_pages(spec, total):
+    if not spec:
+        return list(range(1, total + 1))
+    out = []
     for chunk in spec.split(","):
         chunk = chunk.strip()
         if not chunk:
@@ -209,7 +289,16 @@ def parse_pages(spec: str, total: int) -> list[int]:
     return sorted(set(out))
 
 
-def main(argv: list[str]) -> int:
+def emit(payload):
+    """Write UTF-8 JSON regardless of the Windows console codepage."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    json.dump(payload, sys.stdout, ensure_ascii=False)
+
+
+def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("--pdf", required=True)
     ap.add_argument("--out-dir", required=True)
@@ -217,22 +306,15 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--dpi", type=int, default=150)
     ap.add_argument("--fallback-page", action="store_true")
     ap.add_argument("--min-area-ratio", type=float, default=0.02)
+    ap.add_argument("--layout-model", default="")
     args = ap.parse_args(argv)
     doc = pymupdf.open(args.pdf)
     total = doc.page_count
     doc.close()
-    pages = parse_pages(args.pages, total) if args.pages else list(range(1, total + 1))
-    emit(extract(args.pdf, args.out_dir, pages, args.dpi, args.fallback_page, args.min_area_ratio))
+    pages = parse_pages(args.pages, total)
+    emit(extract(args.pdf, args.out_dir, pages, args.dpi, args.fallback_page, args.min_area_ratio, args.layout_model))
     return 0
 
-
-def emit(payload):
-    """Write UTF-8 JSON regardless of the Windows console codepage."""
-    try:
-        sys.stdout.reconfigure(encoding='utf-8')
-    except Exception:
-        pass
-    json.dump(payload, sys.stdout, ensure_ascii=False)
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))

@@ -15,8 +15,13 @@
 - 图片落 `figures/<笔记名>/p<页3位>-fig<序2位>.png`，不使用 `_assets` 一类下划线辅助目录；笔记内用库内绝对 wikilink 引用。
 - 取图实现见 `py/figures.py`：数字页提取原生嵌入图（含精确版面框与像素），扫描页退化为整页图 + 原页回链；图注取自版面 `caption` 块，一对一配对，不编造。
 
-### 已知限制
-- 扫描页的**图内分割**尚无本地能力：`pymupdf.layout` 对纯图像页返回 0 个块（只有文字类块），本地视觉模型也不返回 bounding box。替代方案见 README「图片能力」。
+### 图片能力（实测）
+- 数字页：`get_image_info` + `extract_image` 取原生像素与精确版面框，图注取自版面 caption 块并一对一配对。
+- 扫描页：改用 **DocLayout-YOLO**（`doclayout_yolo` + torch CPU，权重 40.7 MB）在整页栅格上检测 `figure`/`table`/`isolate_formula` 并裁剪，实测 0.85–2.3 s/页、figure 置信度 0.96。
+- `pymupdf.layout` 仅用于数字页的文字块/图注排序：对纯图像页它返回 0 块，不能切图。
+- 本地视觉模型不返回 bounding box（deepseek-ocr 在 grounding 提示下 0 个 `<|det|>`），故图注在扫描页留空，等 OCR 文本合并后再配对，不编造。
+- 整页栅格仅在检测不到区域时兜底，并附原页回链。
+- 不含任何云端解析依赖（MinerU 已从本机移除）。
 
 ## 1.0.0 — 首个公开版本（2026-10-08）
 
