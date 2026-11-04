@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## 2.0.0 — 双子系统（2026-11-04）
+
+### govern（由 1.0.0 迁入）
+- 目录常量迁移到四区结构：`00Projects`（项目，只读）、`01Knowledge`（知识页）、`02Literature`（文献镜像，只读证据）、`03Reference`（`.bib`，只读）。
+- 证据来源白名单扩展：知识页可引用 `00Projects/` 与 `02Literature/`；写入目标仍然只有 `01Knowledge/`。
+- 健康检查的链接解析、来源上下文与失效来源判定同步识别 `02Literature/`。
+- 构建管线支持 `src/` 子目录，`dist/` 镜像同构。
+
+### library（新增）
+- 命名规则：主 PDF 依据 **Attanger 重命名后的文件名**（`{firstCreator} - {year} - {title}`）判定，主笔记名取其去扩展名的文件名。
+- 补充材料：其余 PDF 的解析结果与其余文本类文件的副本，统一以 `Supplementary - NN - 作者 - 年份 - 标题` 落在 `02Literature/Supplementary/`，`NN` 条目内从 01 递增。
+- 视频类（mp4/avi/mkv/mov/webm/flv/wmv…）一律跳过。
+- 图片落 `figures/<笔记名>/p<页3位>-fig<序2位>.png`，不使用 `_assets` 一类下划线辅助目录；笔记内用库内绝对 wikilink 引用。
+- 取图实现见 `py/figures.py`：数字页提取原生嵌入图（含精确版面框与像素），扫描页退化为整页图 + 原页回链；图注取自版面 `caption` 块，一对一配对，不编造。
+
+### 已知限制
+- 扫描页的**图内分割**尚无本地能力：`pymupdf.layout` 对纯图像页返回 0 个块（只有文字类块），本地视觉模型也不返回 bounding box。替代方案见 README「图片能力」。
+
 ## 1.0.0 — 首个公开版本（2026-10-08）
 
 - 监听项目日志，使用模型提取长期知识候选，并根据语义判断新建、补充、重写或不处理。

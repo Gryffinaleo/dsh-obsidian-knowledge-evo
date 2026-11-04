@@ -1,8 +1,46 @@
-# Knowledge Evolution Plugin 1.0.0
+# dsh-obsidian-knowledge-evo 2.0.0
 
-DeepSeek Harness Desktop 本地 Bundle。本目录是[完整 Vault 仓库](../../../README.md)中的插件部分；治理规则位于同一 Vault 的 `.dsh/skills/obsidian-knowledge-evolution/`。
+DeepSeek Harness Desktop 插件，一个包两个子系统：
 
-## 功能
+| 子系统 | 职责 |
+|---|---|
+| `govern` | 项目日志 → 知识页的进化治理（冲突、回滚、健康检查），由 1.0.0 迁入 |
+| `library` | Zotero → 库的文献镜像：命名、补充材料、PDF 解析、取图、向量检索 |
+
+## 库结构（四区，仅用普通目录名）
+
+```
+00Projects/…                            项目材料（插件只读）
+01Knowledge/<集合>/<作者> - <年> - <标题>.md     书籍主笔记
+01Knowledge/figures/<笔记名>/p012-fig01.png    书籍插图
+02Literature/<集合>/<作者> - <年> - <标题>.md    论文主笔记
+02Literature/figures/<笔记名>/…                 论文插图
+02Literature/Supplementary/Supplementary - 01 - <作者> - <年> - <标题>.md   其余 PDF 解析结果
+02Literature/Supplementary/Supplementary - 02 - <作者> - <年> - <标题>.xlsx 其余文本类文件（只复制）
+03Reference/library.bib                 Better BibTeX 自动导出（只读）
+.dsh/                                   草稿、缓存、日志、状态（Obsidian 不显示）
+```
+
+不使用 `_assets`、`_parsed`、`_drafts` 一类下划线辅助目录：草稿留在 `.dsh/runtime/library/drafts/`，图片统一进 `figures/`。
+
+## 命名规则（library）
+
+- **主 PDF**：附件文件名被 Attanger 按 `{firstCreator} - {year} - {title(≤100)}` 重命名者；判定用文件名，不用 Zotero 的 title 字段。多份命中取页数最多者；都不匹配时回退 `bestAttachment` 并标 `needs_attanger`。
+- **主笔记名** = 主 PDF 文件名去扩展名。
+- **补充材料** = `Supplementary - NN - 作者 - 年份 - 标题`，`NN` 在条目内从 `01` 递增，PDF 解析结果与文本类文件副本共用同一序号空间。
+- **视频**（mp4/avi/mkv/mov/webm/flv/wmv/m4v/mpg/mpeg/3gp/rmvb/ts）一律跳过：不复制、不解析、不登记。
+- **图片** = `p<页码3位>-fig<序2位>.png`，落 `figures/<笔记名>/`，笔记内用库内绝对 wikilink 引用。
+
+## 图片能力（实测）
+
+| 页面类型 | 取图方式 | 结果 |
+|---|---|---|
+| 数字页（有文本层） | `page.get_image_info(hashes=True)` + `doc.extract_image` | 原生像素 + 精确版面框，图注取自版面 `caption` 块，一对一配对 |
+| 扫描页（整页栅格） | 整页渲染兜底 | 每页一张整页图 + `> 原页：[[<PDF>#page=N]]` 回链 |
+
+**已知限制**：扫描页的**图内分割**目前没有本地方案——`pymupdf.layout`（DocLayout-YOLO ONNX）对纯图像页返回 0 个块，本机视觉模型（deepseek-ocr / olmocr2）也不返回 bounding box。要真正切出书里的插图，需要再引入一个整页版面检测模型（如 PP-DocLayout / DocLayout-YOLO 的 onnxruntime 版），或对这些文件回退云端 MinerU。详见 CHANGELOG「已知限制」。
+
+## govern 功能
 
 - 监听 `00Projects/<项目>/日志/*.md`
 - 项目概况和日志自动化只读
