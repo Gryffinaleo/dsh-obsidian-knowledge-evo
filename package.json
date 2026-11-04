@@ -1,0 +1,25 @@
+{
+  "name": "dsh-obsidian-knowledge-evo",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/check.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "files": [
+    "dist/**/*.js",
+    "py/**/*.py",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "description": "DeepSeek Harness Desktop 插件：Obsidian 知识进化治理 + Zotero 文献库镜像/解析/向量检索。",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
