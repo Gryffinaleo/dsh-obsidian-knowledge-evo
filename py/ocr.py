@@ -21,6 +21,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -33,6 +34,20 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_PROMPT = "<|grounding|>Convert the document to markdown."
 MIN_TEXT_CHARS = 40
+_TOKEN_RE = re.compile(r"<\|[^|>]*\|>")
+_LEADING_ROLE_RE = re.compile(r"^\s*(?:user|assistant|system)\s*\n+")
+
+
+def clean(text: str) -> str:
+    """Strip chat-template artefacts the model echoes back.
+
+    deepseek-ocr sometimes prefixes output with `<|im_end|><|md_start|>user`
+    markers; they are template noise, not document content.
+    """
+    out = _TOKEN_RE.sub("", text or "")
+    out = _LEADING_ROLE_RE.sub("", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
 
 
 def pdf_digest(path: str) -> str:
@@ -64,7 +79,7 @@ def ocr_page(host: str, model: str, png: bytes, prompt: str, num_ctx: int, timeo
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read())
     elapsed = time.time() - started
-    text = (payload.get("message") or {}).get("content") or ""
+    text = clean((payload.get("message") or {}).get("content") or "")
     # Ollama reports nanoseconds; keeping them apart separates model load from
     # image prefill and from decode, which is what decides CPU vs GPU.
     metrics = {
