@@ -406,7 +406,7 @@ test('governance change during validation prevents an old-rule knowledge write',
 
 test('plugin disposal stops filesystem watchers registered as Cordis effects',async()=>{
   const f=fixture()
-  const skill=join(f.config.vaultPath,'.dsh','skills','obsidian-knowledge-evolution')
+  const skill=join(f.config.vaultPath,'.dsh','skills','dsh-obsidian-knowledge-evo')
   mkdirSync(join(skill,'references'),{recursive:true})
   writeFileSync(join(skill,'SKILL.md'),'# Governance')
   for(const name of ['knowledge-model','ingestion-rules','evidence-validation','retrieval-rules','semantic-relation','update-permissions','knowledge-rewrite','conflict-handling','health-check']){
@@ -414,7 +414,7 @@ test('plugin disposal stops filesystem watchers registered as Cordis effects',as
   }
   let dispose
   const ctx={workspaceRegistry:{list:()=>[{path:f.config.vaultPath}]},agentLoop:{},effect(factory){dispose=factory()}}
-  applyPlugin(ctx)
+  await applyPlugin(ctx)
   assert.equal(typeof dispose,'function')
   dispose()
   writeFileSync(f.log,f.logText+'\n关闭后新增的内容。')

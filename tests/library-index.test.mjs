@@ -174,13 +174,15 @@ test('设置解析：默认值、显式覆盖、范围收敛、自动发现回�
   assert.throws(() => resolveLibrarySettings([], { zoteroDataDir: '', vaultPath: '' }), /config 必须是对象/)
 })
 
-test('Config 描述符可序列化，并通过 Standard Schema 校验', () => {
+test('Config 描述符可序列化成 JSON Schema，并通过 Standard Schema 校验', () => {
   const json = JSON.parse(JSON.stringify(Config))
   assert.equal(json.type, 'object')
-  assert.ok(json.dict.ocrModel)
-  assert.ok(json.dict.embedModel)
-  assert.equal(json.dict.ocrModel.type, 'string')
-  assert.ok(String(json.dict.ocrModel.meta.description).length > 10)
+  // Host 的配置投影读 toJSON()，必须是 properties 而不是内部 dict，否则该行显示 unsupported。
+  assert.ok(json.properties.ocrModel)
+  assert.ok(json.properties.embedModel)
+  assert.equal(json.properties.ocrModel.type, 'string')
+  assert.ok(String(json.properties.ocrModel.description).length > 10)
+  assert.equal(json.additionalProperties, false)
 
   const ok = Config['~standard'].validate({ ocrModel: 'x', ocrDpi: 200 })
   assert.equal(ok.value.ocrModel, 'x')

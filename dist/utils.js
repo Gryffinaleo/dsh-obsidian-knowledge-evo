@@ -12,7 +12,7 @@ export function pathsFor(config) {
     KNOWLEDGE: join(vault, '01Knowledge'),
     LITERATURE: join(vault, '02Literature'),
     REFERENCE: join(vault, '03Reference'),
-    SKILL: join(vault, '.dsh', 'skills', 'obsidian-knowledge-evolution'),
+    SKILL: join(vault, '.dsh', 'skills', 'dsh-obsidian-knowledge-evo'),
     RUNTIME: runtime,
     HISTORY: join(runtime, 'history'),
     CONFLICTS: join(runtime, 'conflicts'),

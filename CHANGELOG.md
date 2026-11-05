@@ -38,6 +38,15 @@
 - 配置卡（`Config`）：`ocrModel`、`embedModel`、`ollamaBaseUrl`、`pythonExe`、`layoutModelPath`、`zoteroDataDir`、`vaultPath`、`ocrDpi`、`ocrEnabled`、`chunkChars`、`embedBatch`、`debounceMs`、`autoSyncOnStart`。不 import schemastery：本插件以本地目录链接方式安装，第三方依赖会按真实路径解析而失败，故按 Standard Schema 手写描述符。
 - 文献镜像读取元数据依赖 dsh-zotero 的 **library 组件**（`ctx.zoteroLibrary`），作为可选依赖处理：组件未启用时索引与检索照常工作，只有 `lit_sync` 报出需要启用。
 
+### 修订（同日）
+- **仓库搬迁**：源码移到 `<vault>/.dsh/plugins/dsh-obsidian-knowledge-evo`，安装为本地目录 bundle。
+- **skill 目录改名适配**：`pathsFor().SKILL`、`isKnowledgeWorkspace`、`check.mjs`、测试 fixture 全部改为 `.dsh/skills/dsh-obsidian-knowledge-evo`；`check.mjs` 会校验已安装 SKILL 的版本号与 `package.json` 一致。
+- **加载失败不再静默**：原来 `apply()` 在"知识库不是已注册工作区"时直接 return，表现为插件行在、工具与配置卡都不在。现在拆成两段装配——文献子系统（索引/检索/镜像）不依赖工作区，先装好；知识进化治理才需要 `workspace.attachSession`，缺工作区时自动补注册一次，失败只警告并说明怎么手动加。
+- **`vaultPath` 配置项生效**：`discoverVault` 优先级改为 配置 > `DSH_KNOWLEDGE_VAULT` > 已注册工作区扫描，不再只能靠环境变量兜底。
+- **配置卡可投影**：`Config` 的 `toJSON()` 改为输出标准 JSON Schema（`type` + `properties`）。此前返回内部描述符（`dict`/`inner`），Host 无法投影，插件行配置状态显示 `unsupported`，界面上等于没有配置卡。
+- **插件显示元数据**：新增 `locale/zh.json`、`locale/en.json`（`meta.title`/`meta.description`）与 `icon.svg`，`package.json` 补 `exports`/`files`/`license`。
+- **README 重写**：按"一句话定位 + 特性要点 + 安装 + 用法 + 配置 + 边界"的紧凑结构替换原 299 行长文。
+
 ## 1.0.0 — 首个公开版本（2026-10-08）
 
 - 监听项目日志，使用模型提取长期知识候选，并根据语义判断新建、补充、重写或不处理。

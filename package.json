@@ -9,14 +9,23 @@
     "check": "node scripts/check.mjs",
     "test": "npm run build && node --test tests/*.test.mjs"
   },
+  "exports": {
+    ".": "./dist/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
   "files": [
     "dist/**/*.js",
     "py/**/*.py",
     "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
     "README.md",
     "CHANGELOG.md"
   ],
   "description": "DeepSeek Harness Desktop 插件：Obsidian 知识进化治理 + Zotero 文献库镜像/解析/向量检索。",
+  "license": "MIT",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

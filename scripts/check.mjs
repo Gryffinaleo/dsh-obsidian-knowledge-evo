@@ -35,7 +35,7 @@ for (const file of sources) {
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 assert.ok(readFileSync(join(root, 'src/index.ts'), 'utf8').includes("BUILD='" + pkg.version + "-desktop'"), 'BUILD must carry the package version')
 
-const skillPath = join(root, '../../skills/obsidian-knowledge-evolution/SKILL.md')
+const skillPath = join(root, '../../skills/dsh-obsidian-knowledge-evo/SKILL.md')
 if (existsSync(skillPath)) {
   assert.ok(readFileSync(skillPath, 'utf8').includes('version: "' + pkg.version + '"'), 'Installed governance SKILL version mismatch')
   console.log('Installed governance SKILL version: OK (' + pkg.version + ')')

@@ -29,15 +29,30 @@ export const LIBRARY_DEFAULTS = Object.freeze({
   autoSyncOnStart: true,
 })
 
+/** 内部描述符 → 标准 JSON Schema。Host 的配置投影读的就是 `toJSON()` 的结果。 */
+function jsonSchemaOf(field) {
+  const out = { type: field.type }
+  const description = field.meta?.description
+  if (description) out.description = description
+  if (field.dict) {
+    out.properties = Object.fromEntries(Object.entries(field.dict).map(([key, value]) => [key, jsonSchemaOf(value)]))
+    out.additionalProperties = false
+  }
+  if (field.inner) out.items = jsonSchemaOf(field.inner)
+  return out
+}
+
 function descriptor(field) {
   return {
     type: field.type,
     meta: { ...field.meta },
     ...(field.inner ? { inner: descriptor(field.inner) } : {}),
     ...(field.dict ? { dict: Object.fromEntries(Object.entries(field.dict).map(([key, value]) => [key, descriptor(value)])) } : {}),
-    // Host 会剥掉校验副本里的 volatile 元数据；返回独立副本，避免它被改坏后影响下一次描述。
+    // 返回独立的 JSON Schema（type + properties），不返回内部描述符（dict/inner）：
+    // Host 用它投影配置卡，给错形状这一行就显示 unsupported；独立副本也避免
+    // Host 剥 volatile 元数据时改坏后续描述。
     toJSON() {
-      return JSON.parse(JSON.stringify({ ...this, toJSON: undefined }))
+      return JSON.parse(JSON.stringify(jsonSchemaOf(field)))
     },
   }
 }

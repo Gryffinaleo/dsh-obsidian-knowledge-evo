@@ -66,14 +66,16 @@ function validateLocalConfig(local){
 export function isKnowledgeWorkspace(path) {
   return existsSync(join(path, '00Projects'))
     && existsSync(join(path, '01Knowledge'))
-    && existsSync(join(path, '.dsh', 'skills', 'obsidian-knowledge-evolution', 'SKILL.md'))
+    && existsSync(join(path, '.dsh', 'skills', 'dsh-obsidian-knowledge-evo', 'SKILL.md'))
 }
 
-export function discoverVault(ctx) {
-  const explicit = process.env.DSH_KNOWLEDGE_VAULT?.trim()
+export function discoverVault(ctx, options = {}) {
+  // 优先级：插件配置里的 vaultPath > 环境变量 > 已注册工作区里唯一的那个知识库。
+  const configured = typeof options.vaultPath === 'string' ? options.vaultPath.trim() : ''
+  const explicit = configured || process.env.DSH_KNOWLEDGE_VAULT?.trim()
   if (explicit) {
     const absolute = resolve(explicit)
-    if (!isKnowledgeWorkspace(absolute)) throw new Error(`DSH_KNOWLEDGE_VAULT 不是有效知识库: ${absolute}`)
+    if (!isKnowledgeWorkspace(absolute)) throw new Error(`知识库路径无效（缺 00Projects、01Knowledge 或 .dsh/skills/dsh-obsidian-knowledge-evo/SKILL.md）: ${absolute}`)
     return absolute
   }
 
@@ -83,9 +85,34 @@ export function discoverVault(ctx) {
 
   if (candidates.length === 1) return candidates[0]
   if (candidates.length === 0) {
-    throw new Error('未发现工作知识库。请先在 DeepSeek Harness Desktop 左侧“工作区”中添加包含 00Projects、01Knowledge 和 .dsh/skills/obsidian-knowledge-evolution 的目录。')
+    throw new Error('未发现工作知识库。请先在 DeepSeek Harness Desktop 左侧“工作区”中添加包含 00Projects、01Knowledge 和 .dsh/skills/dsh-obsidian-knowledge-evo 的目录。')
   }
-  throw new Error(`发现多个知识库工作区，无法自动选择：${candidates.join(' | ')}。可设置 DSH_KNOWLEDGE_VAULT 指定。`)
+  throw new Error(`发现多个知识库工作区，无法自动选择：${candidates.join(' | ')}。可在插件配置里填 vaultPath，或设置 DSH_KNOWLEDGE_VAULT 指定。`)
+}
+
+/** 在已注册的工作区里找这个知识库；没注册返回 null。 */
+export function findWorkspace(ctx, vaultPath) {
+  return (ctx.workspaceRegistry?.list?.() ?? []).find(item => item?.path === vaultPath) ?? null
+}
+
+/**
+ * 知识库必需是一个已注册的 DSH 工作区，否则内部模型会话无处可挂（`workspace.attachSession`）。
+ * 首次使用时自动补注册一次，省得用户被"插件不加载"卡住；失败只警告，不阻断文献子系统。
+ */
+export async function ensureWorkspace(ctx, vaultPath) {
+  const existing = findWorkspace(ctx, vaultPath)
+  if (existing) return existing
+  const registry = ctx.workspaceRegistry
+  if (!registry || typeof registry.create !== 'function') return null
+  try {
+    await registry.create(vaultPath, 'Obsidian 知识库')
+    const created = findWorkspace(ctx, vaultPath)
+    if (created) console.log(`[obsidian-knowledge-evo] 已把知识库注册为工作区: ${vaultPath}`)
+    return created
+  } catch (error) {
+    console.warn(`[obsidian-knowledge-evo] 自动注册工作区失败（可在左侧“工作区”手动添加）: ${vaultPath} —— ${String(error?.message || error)}`)
+    return null
+  }
 }
 
 export function loadConfig(vaultPath) {
