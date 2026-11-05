@@ -427,6 +427,28 @@ function safeGet(ctx, name) {
 }
 
 /**
+ * 写一个"UI 路由已挂上"的标记文件。
+ *
+ * 目的只有一个：从进程外面能确认这次启动真的加载了带界面的版本，
+ * 而不是"插件行显示 active 但跑的是旧代码"。
+ */
+function writeUiReadyMarker(controller) {
+  try {
+    const dir = controller?.libraryDir
+    if (!dir) return
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'ui-ready.json'), JSON.stringify({
+      at: new Date().toISOString(),
+      routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
+      pid: process.pid,
+      build: '2.0.0-ui',
+    }, null, 2), 'utf8')
+  } catch {
+    // 标记写不进去不影响路由
+  }
+}
+
+/**
  * 注册界面路由，返回统一清理函数。
  * `connection` 服务不存在时静默跳过（不影响文献子系统的其他功能）。
  */
@@ -470,6 +492,9 @@ export function registerUiRoutes(controller, ctx) {
       mount(c, connection, ROUTE_ACT, actHandler, 'obsidian-knowledge-evo: act route')
       mount(c, connection, ROUTE_SETTINGS, settingsHandler, 'obsidian-knowledge-evo: settings route')
       mount(c, connection, ROUTE_MODELS, modelsHandler, 'obsidian-knowledge-evo: models route')
+      // 落地标记：装完没重启、或路由因故没挂上时，排查只看这一个文件就够。
+      // 只有真的挂到了路由才写，避免"看起来已就绪"的假象。
+      if (disposers.length > 0) writeUiReadyMarker(controller)
     })
     if (typeof disposeInject === 'function') disposers.push(disposeInject)
   } catch (error) {
