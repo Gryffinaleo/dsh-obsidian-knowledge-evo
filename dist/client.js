@@ -1,0 +1,1052 @@
+/* Obsidian Knowledge Evolution — browser half.
+ *
+ * Loader format (NOT an ES module): the DSH client loader evaluates this file
+ * with a `require` shim and installs the returned `{ inject, apply }` surface.
+ *
+ * Two surfaces:
+ *   1. `LibraryPanel`  — right-sidebar tab (betterSidebar), polls `state`.
+ *   2. `SettingsPage`  — plugin settings page (slots: plugins.bundle.config).
+ *
+ * The only host contract is docs/ui-contract.md: POST routes under
+ * `api/obsidian-knowledge-evo/`, envelope `{ ok, value }` / `{ ok, error }`.
+ */
+(function () {
+  if (typeof window === 'undefined' || !window.__ModuleLoader__) return
+
+  window.__ModuleLoader__.load({
+    id: 'dsh-obsidian-knowledge-evo',
+    factory: function (require) {
+      var React = require('react')
+      var h = React.createElement
+      var useState = React.useState
+      var useEffect = React.useEffect
+      var useRef = React.useRef
+
+      var NS = 'obsidian-knowledge-evo'
+      var ROUTE = 'api/obsidian-knowledge-evo/'
+      var TAB_ID = 'obsidian-knowledge-evo:library'
+      var POLL_MS = 3000
+
+      // The locale service is late-mounted relative to some renders; keep the
+      // last one seen at apply time so components can bind without props.t.
+      var localeSvc = null
+
+      var DICT = {
+        zh: {
+          'panel.title': '文献库',
+          'panel.description': '索引进度、OCR 队列与同步状态；可暂停或恢复自动更新。',
+          'status.running': '运行中',
+          'status.paused': '已暂停',
+          'status.idle': '空闲',
+          'loading': '正在读取状态…',
+          'error.load': '读取状态失败：{msg}',
+          'error.retry': '重试',
+          'kpi.docs': '已索引文献',
+          'kpi.pages': '页数',
+          'kpi.chunks': '向量块',
+          'kpi.size': '索引体积',
+          'kpi.pendingDocs': '待 OCR 文献',
+          'ocr.title': 'OCR 进度',
+          'ocr.pending': '待处理页',
+          'ocr.done': '已完成页',
+          'ocr.rate': '速率',
+          'ocr.eta': '预计剩余',
+          'ocr.unknown': '未知',
+          'unit.perPage': '秒/页',
+          'unit.day': '天',
+          'unit.hour': '小时',
+          'unit.min': '分钟',
+          'unit.chunk': '块',
+          'unit.doc': '篇',
+          'trend.title': '增长趋势',
+          'trend.empty': '还没有趋势采样（每分钟最多一个点）',
+          'trend.legend': '最近 {n} 个采样点',
+          'busy': '当前任务：{msg}',
+          'recent.event': '最近事件',
+          'recent.sync': '最近同步',
+          'recent.never': '从未',
+          'index.name': '索引',
+          'index.updated': '索引更新于 {time}',
+          'action.pause': '暂停',
+          'action.resume': '恢复',
+          'action.sync': '立即同步',
+          'action.index': '立即建索引',
+          'action.working': '执行中…',
+          'action.busy': '已有任务在跑，请稍后再试',
+          'settings.title': '文献库参数',
+          'settings.description': '保存后立即生效，不需要重启；只提交改动过的字段。',
+          'settings.loading': '正在读取设置…',
+          'settings.save': '保存',
+          'settings.saving': '保存中…',
+          'settings.saved': '已保存',
+          'settings.nochange': '没有改动',
+          'settings.effective': '当前生效值',
+          'settings.invalidInt': '{key} 必须是正整数',
+          'settings.custom': '自定义…',
+          'settings.useList': '从列表选择',
+          'settings.on': '开',
+          'settings.off': '关',
+          'settings.loadFailed': '读取设置失败：{msg}',
+          'settings.saveFailed': '保存失败：{msg}',
+          'group.connection': '连接',
+          'group.models': '模型',
+          'group.parsing': '解析',
+          'group.sync': '同步',
+          'field.zoteroDataDir': 'Zotero 数据目录',
+          'field.vaultPath': 'Obsidian 库路径',
+          'field.ollamaBaseUrl': 'Ollama 地址',
+          'field.pythonExe': 'Python 解释器',
+          'field.ocrModel': 'OCR 模型',
+          'field.embedModel': '嵌入模型',
+          'field.layoutModelPath': '版面模型路径',
+          'field.ocrDpi': 'OCR DPI',
+          'field.ocrEnabled': '启用 OCR',
+          'field.chunkChars': '分块字符数',
+          'field.embedBatch': '嵌入批大小',
+          'field.debounceMs': '变更防抖（毫秒）',
+          'field.autoSyncOnStart': '启动时自动同步',
+          'field.none': '（未设置）'
+        },
+        en: {
+          'panel.title': 'Literature library',
+          'panel.description': 'Index progress, OCR queue and sync state; pause or resume automatic updates.',
+          'status.running': 'Running',
+          'status.paused': 'Paused',
+          'status.idle': 'Idle',
+          'loading': 'Reading state…',
+          'error.load': 'Failed to read state: {msg}',
+          'error.retry': 'Retry',
+          'kpi.docs': 'Indexed documents',
+          'kpi.pages': 'Pages',
+          'kpi.chunks': 'Vector chunks',
+          'kpi.size': 'Index size',
+          'kpi.pendingDocs': 'OCR-pending docs',
+          'ocr.title': 'OCR progress',
+          'ocr.pending': 'Pending pages',
+          'ocr.done': 'Done pages',
+          'ocr.rate': 'Rate',
+          'ocr.eta': 'Time left',
+          'ocr.unknown': 'unknown',
+          'unit.perPage': 's/page',
+          'unit.day': 'd',
+          'unit.hour': 'h',
+          'unit.min': 'min',
+          'unit.chunk': 'chunks',
+          'unit.doc': 'docs',
+          'trend.title': 'Growth',
+          'trend.empty': 'No trend samples yet (at most one per minute)',
+          'trend.legend': 'Last {n} samples',
+          'busy': 'Current task: {msg}',
+          'recent.event': 'Last event',
+          'recent.sync': 'Last sync',
+          'recent.never': 'never',
+          'index.name': 'Index',
+          'index.updated': 'Index updated {time}',
+          'action.pause': 'Pause',
+          'action.resume': 'Resume',
+          'action.sync': 'Sync now',
+          'action.index': 'Index now',
+          'action.working': 'Working…',
+          'action.busy': 'A task is already running, try again shortly',
+          'settings.title': 'Library settings',
+          'settings.description': 'Changes apply immediately, no restart; only modified keys are submitted.',
+          'settings.loading': 'Reading settings…',
+          'settings.save': 'Save',
+          'settings.saving': 'Saving…',
+          'settings.saved': 'Saved',
+          'settings.nochange': 'Nothing changed',
+          'settings.effective': 'Effective values',
+          'settings.invalidInt': '{key} must be a positive integer',
+          'settings.custom': 'Custom…',
+          'settings.useList': 'Pick from list',
+          'settings.on': 'on',
+          'settings.off': 'off',
+          'settings.loadFailed': 'Failed to read settings: {msg}',
+          'settings.saveFailed': 'Save failed: {msg}',
+          'group.connection': 'Connection',
+          'group.models': 'Models',
+          'group.parsing': 'Parsing',
+          'group.sync': 'Sync',
+          'field.zoteroDataDir': 'Zotero data directory',
+          'field.vaultPath': 'Obsidian vault path',
+          'field.ollamaBaseUrl': 'Ollama base URL',
+          'field.pythonExe': 'Python executable',
+          'field.ocrModel': 'OCR model',
+          'field.embedModel': 'Embedding model',
+          'field.layoutModelPath': 'Layout model path',
+          'field.ocrDpi': 'OCR DPI',
+          'field.ocrEnabled': 'Enable OCR',
+          'field.chunkChars': 'Chunk characters',
+          'field.embedBatch': 'Embedding batch',
+          'field.debounceMs': 'Change debounce (ms)',
+          'field.autoSyncOnStart': 'Sync on start',
+          'field.none': '(not set)'
+        }
+      }
+
+      var CSS = [
+        '.oke-panel{box-sizing:border-box;display:flex;flex-direction:column;gap:10px;height:100%;overflow-y:auto;padding:12px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:12px;line-height:1.5}',
+        '.oke-head{display:flex;align-items:center;gap:8px;min-width:0}',
+        '.oke-title{margin:0;flex:1;min-width:0;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.oke-pill{display:inline-flex;align-items:center;gap:5px;flex:none;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;padding:1px 8px;font-size:11px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2)}',
+        '.oke-pill .oke-dot{width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-label-secondary)}',
+        '.oke-pill-running{color:var(--dsw-alias-state-success-primary)}',
+        '.oke-pill-running .oke-dot{background:var(--dsw-alias-state-success-primary)}',
+        '.oke-pill-paused{color:var(--dsw-alias-state-warn-primary)}',
+        '.oke-pill-paused .oke-dot{background:var(--dsw-alias-state-warn-primary)}',
+        '.oke-error{display:flex;align-items:flex-start;gap:8px;border:1px solid var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);color:var(--dsw-alias-state-error-primary);border-radius:8px;padding:6px 8px}',
+        '.oke-error-text{flex:1;min-width:0;overflow-wrap:anywhere}',
+        '.oke-btn{font:inherit;font-size:11px;cursor:pointer;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border-radius:6px;padding:3px 10px}',
+        '.oke-btn:hover:enabled{border-color:var(--dsw-alias-label-secondary)}',
+        '.oke-btn:disabled{opacity:.5;cursor:default}',
+        '.oke-btn-primary{background:var(--dsw-alias-button-primary-fill);border-color:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground)}',
+        '.oke-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}',
+        '.oke-stack{display:flex;flex-direction:column;gap:10px}',
+        '.oke-kpi{display:flex;flex-direction:column;gap:1px;min-width:0;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);border-radius:8px;padding:7px 9px}',
+        '.oke-kpi-label{color:var(--dsw-alias-label-secondary);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.oke-kpi-value{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}',
+        '.oke-kpi-sub{color:var(--dsw-alias-label-secondary);font-size:10px;font-variant-numeric:tabular-nums}',
+        '.oke-section{display:flex;flex-direction:column;gap:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);border-radius:8px;padding:8px 10px}',
+        '.oke-section-title{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0;font-size:11px;font-weight:600;color:var(--dsw-alias-label-secondary)}',
+        '.oke-section-title b{color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}',
+        '.oke-spark{display:block;width:100%;height:52px}',
+        '.oke-spark-base{stroke:var(--dsw-alias-border-l1);stroke-width:1}',
+        '.oke-spark-line{fill:none;stroke:var(--dsw-alias-brand-primary);stroke-width:1.5}',
+        '.oke-bar{height:6px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);overflow:hidden}',
+        '.oke-bar-fill{height:100%;background:var(--dsw-alias-brand-primary);border-radius:999px;transition:width .3s ease}',
+        '.oke-bar-meta{display:flex;justify-content:space-between;gap:8px;color:var(--dsw-alias-label-secondary);font-size:10px;font-variant-numeric:tabular-nums}',
+        '.oke-rows{display:flex;flex-direction:column;gap:3px}',
+        '.oke-row{display:flex;justify-content:space-between;gap:10px;font-size:11px}',
+        '.oke-row-k{color:var(--dsw-alias-label-secondary);white-space:nowrap}',
+        '.oke-row-v{color:var(--dsw-alias-label-primary);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.oke-actions{display:flex;flex-wrap:wrap;gap:6px}',
+        '.oke-msg{color:var(--dsw-alias-state-success-primary);font-size:11px;overflow-wrap:anywhere}',
+        '.oke-muted{color:var(--dsw-alias-label-secondary);font-size:11px}',
+        '.oke-hint{color:var(--dsw-alias-label-secondary);font-size:11px;overflow-wrap:anywhere;word-break:break-all}',
+        '.oke-settings{box-sizing:border-box;display:flex;flex-direction:column;gap:14px;max-width:880px;padding:4px 2px 18px;color:var(--dsw-alias-label-primary);font-size:12px}',
+        '.oke-settings-head h3{margin:0 0 2px;font-size:14px;font-weight:600}',
+        '.oke-settings-head p{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px}',
+        '.oke-group{display:flex;flex-direction:column;gap:10px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);border-radius:10px;padding:12px 14px}',
+        '.oke-group-title{margin:0;font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary)}',
+        '.oke-field{display:flex;flex-direction:column;gap:4px;min-width:0}',
+        '.oke-field-label{font-size:11px;color:var(--dsw-alias-label-secondary)}',
+        '.oke-input,.oke-select{box-sizing:border-box;width:100%;font:inherit;font-size:12px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:4px 8px;outline:none}',
+        '.oke-input:focus,.oke-select:focus{border-color:var(--dsw-alias-brand-primary)}',
+        '.oke-row-inline{display:flex;align-items:center;gap:8px;min-width:0}',
+        '.oke-row-inline .oke-input{flex:1}',
+        '.oke-toggle{position:relative;flex:none;width:34px;height:18px;padding:0;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:var(--dsw-alias-bg-layer-2);cursor:pointer}',
+        '.oke-toggle-dot{position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--dsw-alias-label-secondary);transition:transform .15s ease,background .15s ease}',
+        '.oke-toggle-on{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary)}',
+        '.oke-toggle-on .oke-toggle-dot{transform:translateX(16px);background:var(--dsw-alias-label-primary-foreground)}',
+        '.oke-footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}'
+      ].join('')
+
+      // ---------------------------------------------------------------- utils
+
+      function fill(text, params) {
+        var out = String(text === undefined ? '' : text)
+        if (!params) return out
+        Object.keys(params).forEach(function (key) {
+          out = out.split('{' + key + '}').join(String(params[key]))
+        })
+        return out
+      }
+
+      function readableError(error) {
+        if (!error) return 'unknown error'
+        if (typeof error === 'string') return error
+        if (error.message !== undefined && error.message !== null) return String(error.message)
+        return String(error)
+      }
+
+      function num(value) {
+        var n = Number(value)
+        return Number.isFinite(n) ? n : 0
+      }
+
+      function arr(value) {
+        if (!Array.isArray(value)) return []
+        return value.filter(function (item) { return typeof item === 'string' && item !== '' })
+      }
+
+      function fmtNum(value) {
+        var n = Number(value)
+        return Number.isFinite(n) ? n.toLocaleString('en-US') : '—'
+      }
+
+      function fmtMb(value) {
+        var n = Number(value)
+        if (!Number.isFinite(n) || n <= 0) return '—'
+        if (n >= 1024) return (n / 1024).toFixed(2) + ' GB'
+        return Math.round(n) + ' MB'
+      }
+
+      function fmtRate(secPerPage, t) {
+        var n = Number(secPerPage)
+        if (!Number.isFinite(n) || n <= 0) return '—'
+        return n.toFixed(1) + ' ' + t('unit.perPage')
+      }
+
+      function fmtEta(hours, t) {
+        var n = Number(hours)
+        if (!Number.isFinite(n) || n < 0) return '—'
+        if (n >= 24) return (n / 24).toFixed(1) + ' ' + t('unit.day')
+        if (n >= 1) return n.toFixed(1) + ' ' + t('unit.hour')
+        return Math.max(1, Math.round(n * 60)) + ' ' + t('unit.min')
+      }
+
+      function fmtTime(iso, t) {
+        if (!iso) return t('recent.never')
+        var date = new Date(iso)
+        if (isNaN(date.getTime())) return String(iso)
+        return date.toLocaleString()
+      }
+
+      function insertStyles(css) {
+        if (typeof document === 'undefined' || !document.head) return function () {}
+        var key = 'dsh-obsidian-knowledge-evo/client.css'
+        var existing = document.querySelector('style[data-plugin-css="' + key + '"]')
+        if (existing) return function () {}
+        var tag = document.createElement('style')
+        tag.setAttribute('data-plugin', 'dsh-obsidian-knowledge-evo')
+        tag.setAttribute('data-plugin-css', key)
+        tag.textContent = css
+        document.head.appendChild(tag)
+        return function () {
+          try { if (tag.parentNode) tag.parentNode.removeChild(tag) } catch (error) { /* already gone */ }
+        }
+      }
+
+      // ------------------------------------------------------------------ api
+
+      function post(route, body) {
+        var init = {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body || {})
+        }
+        return fetch(ROUTE + route, init).then(function (response) {
+          return response.json().catch(function () {
+            throw new Error('HTTP ' + response.status)
+          }).then(function (data) {
+            if (data && data.ok === true) return data.value
+            var error = data && data.error
+            var message = error && error.message
+              ? error.message
+              : (error && error.code ? error.code : 'HTTP ' + response.status)
+            throw new Error(String(message))
+          })
+        })
+      }
+
+      // ---------------------------------------------------------------- hooks
+
+      function useT(props) {
+        var forcePair = useState(0)
+        var force = forcePair[1]
+        useEffect(function () {
+          if (!localeSvc || typeof localeSvc.subscribe !== 'function') return undefined
+          return localeSvc.subscribe(function () { force(function (value) { return value + 1 }) })
+        }, [])
+        return function t(key, params) {
+          if (props && typeof props.t === 'function') {
+            try { return props.t(key, params) } catch (error) { /* fall through */ }
+          }
+          if (localeSvc && typeof localeSvc.bind === 'function') {
+            try { return localeSvc.bind(NS)(key, params) } catch (error) { /* fall through */ }
+          }
+          return fill(DICT.zh[key] || key, params)
+        }
+      }
+
+      // ------------------------------------------------------------- controls
+
+      function Btn(props) {
+        return h('button', {
+          type: 'button',
+          className: 'oke-btn' + (props.primary ? ' oke-btn-primary' : ''),
+          disabled: props.disabled === true,
+          onClick: props.onClick
+        }, props.label)
+      }
+
+      function Toggle(props) {
+        return h('button', {
+          type: 'button',
+          role: 'switch',
+          'aria-checked': props.checked === true,
+          'aria-label': props.label,
+          className: 'oke-toggle' + (props.checked === true ? ' oke-toggle-on' : ''),
+          onClick: function () { props.onChange(props.checked !== true) }
+        }, h('span', { className: 'oke-toggle-dot' }))
+      }
+
+      function Kpi(props) {
+        return h('div', { className: 'oke-kpi' },
+          h('div', { className: 'oke-kpi-label', title: props.label }, props.label),
+          h('div', { className: 'oke-kpi-value' }, props.value),
+          props.sub ? h('div', { className: 'oke-kpi-sub' }, props.sub) : null
+        )
+      }
+
+      function StatusPill(props) {
+        var t = props.t
+        var status = props.status
+        return h('span', { className: 'oke-pill oke-pill-' + status },
+          h('span', { className: 'oke-dot' }),
+          t('status.' + status)
+        )
+      }
+
+      function Spark(props) {
+        var trend = Array.isArray(props.trend) ? props.trend : []
+        if (trend.length < 2) return h('div', { className: 'oke-muted' }, props.t('trend.empty'))
+        var values = trend.map(function (point) { return num(point && point[props.pick]) })
+        var max = Math.max.apply(null, values.concat([1]))
+        var width = values.length
+        var points = values.map(function (value, index) {
+          var x = (index * (width - 1)) / (values.length - 1)
+          var y = 56 - (value / max) * 46
+          return x.toFixed(2) + ',' + y.toFixed(2)
+        }).join(' ')
+        return h('svg', {
+          className: 'oke-spark',
+          viewBox: '0 0 ' + width + ' 60',
+          preserveAspectRatio: 'none',
+          role: 'img',
+          'aria-label': props.label
+        },
+          h('line', { className: 'oke-spark-base', x1: 0, y1: 56, x2: width, y2: 56 }),
+          h('polyline', {
+            className: 'oke-spark-line',
+            points: points,
+            vectorEffect: 'non-scaling-stroke'
+          })
+        )
+      }
+
+      // ---------------------------------------------------------------- panel
+
+      function statusOf(snapshot) {
+        if (!snapshot) return 'idle'
+        var state = snapshot.state || {}
+        if (state.paused === true) return 'paused'
+        if (snapshot.busy) return 'running'
+        if (snapshot.ocr && snapshot.ocr.running === true) return 'running'
+        return 'idle'
+      }
+
+      function LibraryPanel(props) {
+        var t = useT(props)
+        var snapPair = useState(null)
+        var snap = snapPair[0]
+        var setSnap = snapPair[1]
+        var errPair = useState(null)
+        var error = errPair[0]
+        var setError = errPair[1]
+        var msgPair = useState(null)
+        var message = msgPair[0]
+        var setMessage = msgPair[1]
+        var pendingPair = useState(null)
+        var pending = pendingPair[0]
+        var setPending = pendingPair[1]
+        var noncePair = useState(0)
+        var nonce = noncePair[0]
+        var setNonce = noncePair[1]
+        var aliveRef = useRef(true)
+        var visible = !props || props.visible !== false
+
+        useEffect(function () {
+          aliveRef.current = true
+          if (!visible) {
+            return function () { aliveRef.current = false }
+          }
+          var tick = function () {
+            post('state', {}).then(function (value) {
+              if (!aliveRef.current) return
+              setSnap(value)
+              setError(null)
+            }).catch(function (cause) {
+              if (!aliveRef.current) return
+              setError(t('error.load', { msg: readableError(cause) }))
+            })
+          }
+          tick()
+          var timer = setInterval(tick, POLL_MS)
+          return function () {
+            aliveRef.current = false
+            clearInterval(timer)
+          }
+        }, [visible, nonce])
+
+        var runAction = function (action) {
+          if (pending !== null) return
+          setPending(action)
+          setMessage(null)
+          setError(null)
+          post('act', { action: action }).then(function (value) {
+            if (!aliveRef.current) return
+            setPending(null)
+            setMessage(value && value.message ? String(value.message) : t('action.working'))
+            return post('state', {}).then(function (next) {
+              if (aliveRef.current) setSnap(next)
+            }).catch(function () { /* the next poll retries */ })
+          }).catch(function (cause) {
+            if (!aliveRef.current) return
+            setPending(null)
+            setError(readableError(cause))
+          })
+        }
+
+        var children = [
+          h('div', { className: 'oke-head', key: 'head' },
+            h('h2', { className: 'oke-title', title: t('panel.description') }, t('panel.title')),
+            h(StatusPill, { status: statusOf(snap), t: t })
+          )
+        ]
+
+        if (error) {
+          children.push(h('div', { className: 'oke-error', role: 'alert', key: 'error' },
+            h('span', { className: 'oke-error-text' }, error),
+            h(Btn, {
+              label: t('error.retry'),
+              onClick: function () { setError(null); setNonce(nonce + 1) }
+            })
+          ))
+        }
+
+        if (!snap && !error) {
+          children.push(h('div', { className: 'oke-muted', key: 'loading' }, t('loading')))
+        }
+
+        if (snap) children.push(h(PanelBody, { key: 'body', snap: snap, t: t }))
+
+        children.push(h('div', { className: 'oke-actions', key: 'actions' },
+          h(Btn, {
+            label: pending === 'pause' ? t('action.working') : t('action.pause'),
+            disabled: !snap || pending !== null || (snap.state && snap.state.paused === true),
+            onClick: function () { runAction('pause') }
+          }),
+          h(Btn, {
+            label: pending === 'resume' ? t('action.working') : t('action.resume'),
+            disabled: !snap || pending !== null || !(snap.state && snap.state.paused === true),
+            onClick: function () { runAction('resume') }
+          }),
+          h(Btn, {
+            label: pending === 'sync' ? t('action.working') : t('action.sync'),
+            disabled: !snap || pending !== null,
+            onClick: function () { runAction('sync') }
+          }),
+          h(Btn, {
+            label: pending === 'index' ? t('action.working') : t('action.index'),
+            primary: true,
+            disabled: !snap || pending !== null,
+            onClick: function () { runAction('index') }
+          })
+        ))
+
+        if (message) children.push(h('div', { className: 'oke-msg', role: 'status', key: 'msg' }, message))
+        if (snap && snap.baseDir) children.push(h('div', { className: 'oke-hint', key: 'base' }, String(snap.baseDir)))
+
+        return h('div', { className: 'oke-panel' }, children)
+      }
+
+      function PanelBody(props) {
+        var snap = props.snap
+        var t = props.t
+        var index = snap.index || {}
+        var ocr = snap.ocr || {}
+        var state = snap.state || {}
+        var trend = Array.isArray(snap.trend) ? snap.trend : []
+        var done = num(ocr.donePages)
+        var pendingPages = num(ocr.pendingPages)
+        var total = done + pendingPages
+        var percent = total > 0 ? Math.round((done / total) * 100) : 0
+        var chunkSum = trend.reduce(function (sum, point) { return sum + num(point && point.chunks) }, 0)
+        var pick = chunkSum > 0 ? 'chunks' : 'docs'
+
+        var kpis = h('div', { className: 'oke-kpis' },
+          h(Kpi, {
+            label: t('kpi.docs'),
+            value: fmtNum(index.docs),
+            sub: num(ocr.pendingDocs) > 0 ? t('kpi.pendingDocs') + ' ' + fmtNum(ocr.pendingDocs) : null
+          }),
+          h(Kpi, { label: t('kpi.pages'), value: fmtNum(index.pages) }),
+          h(Kpi, { label: t('kpi.chunks'), value: fmtNum(index.count) }),
+          h(Kpi, { label: t('kpi.size'), value: fmtMb(index.mb) })
+        )
+
+        var busy = snap.busy
+          ? h('div', { className: 'oke-muted' }, t('busy', { msg: String(snap.busy) }))
+          : null
+
+        var ocrSection = h('section', { className: 'oke-section' },
+          h('h3', { className: 'oke-section-title' },
+            h('span', null, t('ocr.title')),
+            h('b', null, percent + '%')
+          ),
+          h('div', { className: 'oke-bar' },
+            h('div', { className: 'oke-bar-fill', style: { width: percent + '%' } })
+          ),
+          h('div', { className: 'oke-bar-meta' },
+            h('span', null, t('ocr.done') + ' ' + fmtNum(done)),
+            h('span', null, t('ocr.pending') + ' ' + fmtNum(pendingPages))
+          ),
+          h('div', { className: 'oke-rows' },
+            h(InfoRow, { label: t('ocr.rate'), value: fmtRate(ocr.secPerPage, t) }),
+            h(InfoRow, { label: t('ocr.eta'), value: fmtEta(ocr.etaHours, t) })
+          )
+        )
+
+        var trendSection = h('section', { className: 'oke-section' },
+          h('h3', { className: 'oke-section-title' },
+            h('span', null, t('trend.title')),
+            h('b', null, t('trend.legend', { n: trend.length }))
+          ),
+          h(Spark, { trend: trend, pick: pick, t: t, label: t('trend.title') })
+        )
+
+        var recentSection = h('section', { className: 'oke-section' },
+          h('h3', { className: 'oke-section-title' }, h('span', null, t('recent.event'))),
+          h('div', { className: 'oke-rows' },
+            h(InfoRow, { label: t('recent.event'), value: fmtTime(state.lastEventAt, t) }),
+            h(InfoRow, { label: t('recent.sync'), value: fmtTime(state.lastSyncAt, t) }),
+            h(InfoRow, {
+              label: t('index.name'),
+              value: index.name
+                ? String(index.name) + (index.dim ? ' · ' + index.dim + 'd' : '')
+                : '—'
+            })
+          ),
+          index.updatedAt ? h('div', { className: 'oke-hint' }, t('index.updated', { time: fmtTime(index.updatedAt, t) })) : null
+        )
+
+        return h('div', { className: 'oke-stack' },
+          kpis, busy, ocrSection, trendSection, recentSection)
+      }
+
+      function InfoRow(props) {
+        return h('div', { className: 'oke-row' },
+          h('span', { className: 'oke-row-k', title: props.label }, props.label),
+          h('span', { className: 'oke-row-v', title: String(props.value) }, props.value)
+        )
+      }
+
+      // ------------------------------------------------------------- settings
+
+      var GROUPS = [
+        {
+          id: 'connection',
+          fields: [
+            { key: 'zoteroDataDir', type: 'text' },
+            { key: 'vaultPath', type: 'text' },
+            { key: 'ollamaBaseUrl', type: 'text' },
+            { key: 'pythonExe', type: 'text' }
+          ]
+        },
+        {
+          id: 'models',
+          fields: [
+            { key: 'ocrModel', type: 'model', list: 'vision' },
+            { key: 'embedModel', type: 'model', list: 'embedding' },
+            { key: 'layoutModelPath', type: 'text' }
+          ]
+        },
+        {
+          id: 'parsing',
+          fields: [
+            { key: 'ocrDpi', type: 'int' },
+            { key: 'ocrEnabled', type: 'bool' },
+            { key: 'chunkChars', type: 'int' },
+            { key: 'embedBatch', type: 'int' }
+          ]
+        },
+        {
+          id: 'sync',
+          fields: [
+            { key: 'debounceMs', type: 'int' },
+            { key: 'autoSyncOnStart', type: 'bool' }
+          ]
+        }
+      ]
+
+      var FIELDS = []
+      GROUPS.forEach(function (group) {
+        group.fields.forEach(function (field) {
+          field.group = group.id
+          FIELDS.push(field)
+        })
+      })
+
+      function normalizeForm(settings) {
+        var source = settings && typeof settings === 'object' ? settings : {}
+        var out = {}
+        FIELDS.forEach(function (field) {
+          var raw = source[field.key]
+          if (field.type === 'bool') out[field.key] = raw !== false
+          else out[field.key] = raw === undefined || raw === null ? '' : String(raw)
+        })
+        return out
+      }
+
+      function formatValue(value, t) {
+        if (value === undefined || value === null || value === '') return t('field.none')
+        if (typeof value === 'boolean') return value ? t('settings.on') : t('settings.off')
+        return String(value)
+      }
+
+      function SettingsPage(props) {
+        var t = useT(props)
+        var snapPair = useState(null)
+        var snap = snapPair[0]
+        var setSnap = snapPair[1]
+        var modelsPair = useState({ vision: [], embedding: [] })
+        var models = modelsPair[0]
+        var setModels = modelsPair[1]
+        var formPair = useState(null)
+        var form = formPair[0]
+        var setForm = formPair[1]
+        var initialPair = useState(null)
+        var initial = initialPair[0]
+        var setInitial = initialPair[1]
+        var errPair = useState(null)
+        var error = errPair[0]
+        var setError = errPair[1]
+        var noticePair = useState(null)
+        var notice = noticePair[0]
+        var setNotice = noticePair[1]
+        var savingPair = useState(false)
+        var saving = savingPair[0]
+        var setSaving = savingPair[1]
+        var customPair = useState({})
+        var customKeys = customPair[0]
+        var setCustomKeys = customPair[1]
+        var aliveRef = useRef(true)
+
+        var adopt = function (value, list) {
+          var settings = value && value.settings && typeof value.settings === 'object' ? value.settings : {}
+          setSnap(value || null)
+          setForm(normalizeForm(settings))
+          setInitial(normalizeForm(settings))
+          setNotice(null)
+          if (list) setModels({ vision: arr(list.vision), embedding: arr(list.embedding) })
+          else if (value && value.models) setModels({ vision: arr(value.models.vision), embedding: arr(value.models.embedding) })
+        }
+
+        var load = function () {
+          setError(null)
+          post('state', {}).then(function (value) {
+            if (!aliveRef.current) return
+            adopt(value, null)
+            return post('models', {}).then(function (list) {
+              if (!aliveRef.current) return
+              if (list) setModels({ vision: arr(list.vision), embedding: arr(list.embedding) })
+            }).catch(function () { /* models are optional; state.models is the fallback */ })
+          }).catch(function (cause) {
+            if (!aliveRef.current) return
+            setError(t('settings.loadFailed', { msg: readableError(cause) }))
+          })
+        }
+
+        useEffect(function () {
+          aliveRef.current = true
+          load()
+          return function () { aliveRef.current = false }
+        }, [])
+
+        var setField = function (key, value) {
+          setForm(function (prev) {
+            var next = Object.assign({}, prev || {})
+            next[key] = value
+            return next
+          })
+        }
+
+        var setCustom = function (key, value) {
+          setCustomKeys(function (prev) {
+            var next = Object.assign({}, prev || {})
+            next[key] = value
+            return next
+          })
+        }
+
+        var save = function () {
+          if (saving || !form || !initial) return
+          var patch = {}
+          var invalid = null
+          FIELDS.forEach(function (field) {
+            var value = form[field.key]
+            if (field.type === 'bool') {
+              if (value !== initial[field.key]) patch[field.key] = value === true
+              return
+            }
+            var text = value === undefined || value === null ? '' : String(value)
+            if (text === String(initial[field.key] === undefined ? '' : initial[field.key])) return
+            if (field.type === 'int') {
+              var parsed = Number(text)
+              if (!Number.isInteger(parsed) || parsed < 1) {
+                if (invalid === null) invalid = field.key
+                return
+              }
+              patch[field.key] = parsed
+            } else {
+              patch[field.key] = text
+            }
+          })
+          if (invalid !== null) {
+            setError(t('settings.invalidInt', { key: t('field.' + invalid) }))
+            return
+          }
+          if (Object.keys(patch).length === 0) {
+            setError(null)
+            setNotice(t('settings.nochange'))
+            return
+          }
+          setSaving(true)
+          setError(null)
+          setNotice(null)
+          post('settings', { patch: patch }).then(function (value) {
+            if (!aliveRef.current) return
+            setSaving(false)
+            setNotice(t('settings.saved'))
+            var settings = value && typeof value === 'object' ? value : null
+            if (settings) {
+              setSnap(function (prev) {
+                return Object.assign({}, prev || {}, { settings: settings })
+              })
+              setForm(normalizeForm(settings))
+              setInitial(normalizeForm(settings))
+            }
+          }).catch(function (cause) {
+            if (!aliveRef.current) return
+            setSaving(false)
+            setError(t('settings.saveFailed', { msg: readableError(cause) }))
+          })
+        }
+
+        var renderField = function (field) {
+          var key = field.key
+          var id = 'oke-field-' + key
+          var value = form ? form[key] : ''
+          var control = null
+          if (field.type === 'bool') {
+            control = h('div', { className: 'oke-row-inline' },
+              h(Toggle, {
+                checked: value === true,
+                label: t('field.' + key),
+                onChange: function (next) { setField(key, next) }
+              }),
+              h('span', { className: 'oke-hint' }, value === true ? t('settings.on') : t('settings.off'))
+            )
+          } else if (field.type === 'model') {
+            var list = models[field.list] || []
+            var current = value === undefined || value === null ? '' : String(value)
+            var isCustom = customKeys[key] === true || (current !== '' && list.indexOf(current) < 0)
+            if (isCustom) {
+              control = h('div', { className: 'oke-row-inline' },
+                h('input', {
+                  id: id,
+                  className: 'oke-input',
+                  type: 'text',
+                  value: current,
+                  spellCheck: false,
+                  onChange: function (event) { setField(key, event.target.value) }
+                }),
+                h(Btn, {
+                  label: t('settings.useList'),
+                  onClick: function () {
+                    setCustom(key, false)
+                    if (list.length > 0 && list.indexOf(current) < 0) setField(key, list[0])
+                  }
+                })
+              )
+            } else {
+              control = h('select', {
+                id: id,
+                className: 'oke-select',
+                value: current === '' ? '' : current,
+                onChange: function (event) {
+                  var next = event.target.value
+                  if (next === '__custom__') setCustom(key, true)
+                  else setField(key, next)
+                }
+              },
+                h('option', { value: '' }, '—'),
+                list.map(function (option) { return h('option', { key: option, value: option }, option) }),
+                h('option', { value: '__custom__' }, t('settings.custom'))
+              )
+            }
+          } else {
+            control = h('input', {
+              id: id,
+              className: 'oke-input',
+              type: field.type === 'int' ? 'number' : 'text',
+              min: field.type === 'int' ? 1 : undefined,
+              value: value === undefined || value === null ? '' : String(value),
+              spellCheck: false,
+              onChange: function (event) { setField(key, event.target.value) }
+            })
+          }
+          return h('div', { className: 'oke-field', key: key },
+            h('label', { className: 'oke-field-label', htmlFor: id }, t('field.' + key)),
+            control
+          )
+        }
+
+        var children = [
+          h('div', { className: 'oke-settings-head', key: 'head' },
+            h('h3', null, t('settings.title')),
+            h('p', null, t('settings.description'))
+          )
+        ]
+
+        if (error) {
+          children.push(h('div', { className: 'oke-error', role: 'alert', key: 'error' },
+            h('span', { className: 'oke-error-text' }, error),
+            h(Btn, { label: t('error.retry'), onClick: function () { load() } })
+          ))
+        }
+
+        if (!form && !error) {
+          children.push(h('div', { className: 'oke-muted', key: 'loading' }, t('settings.loading')))
+        }
+
+        if (form) {
+          children.push(h('div', { key: 'groups', className: 'oke-stack' },
+            GROUPS.map(function (group) {
+              return h('section', { className: 'oke-group', key: group.id },
+                h('h4', { className: 'oke-group-title' }, t('group.' + group.id)),
+                group.fields.map(renderField)
+              )
+            })
+          ))
+
+          children.push(h('div', { className: 'oke-footer', key: 'footer' },
+            h(Btn, {
+              label: saving ? t('settings.saving') : t('settings.save'),
+              primary: true,
+              disabled: saving,
+              onClick: save
+            }),
+            notice ? h('span', { className: 'oke-msg', role: 'status' }, notice) : null
+          ))
+
+          children.push(h(EffectiveValues, { key: 'effective', snap: snap, t: t }))
+        }
+
+        return h('div', { className: 'oke-settings' }, children)
+      }
+
+      function EffectiveValues(props) {
+        var settings = props.snap && props.snap.settings && typeof props.snap.settings === 'object'
+          ? props.snap.settings
+          : null
+        if (!settings) return null
+        var rows = FIELDS.filter(function (field) {
+          return Object.prototype.hasOwnProperty.call(settings, field.key)
+        }).map(function (field) {
+          return h(InfoRow, {
+            key: field.key,
+            label: props.t('field.' + field.key),
+            value: formatValue(settings[field.key], props.t)
+          })
+        })
+        if (rows.length === 0) return null
+        return h('section', { className: 'oke-group' },
+          h('h4', { className: 'oke-group-title' }, props.t('settings.effective')),
+          h('div', { className: 'oke-rows' }, rows)
+        )
+      }
+
+      // ----------------------------------------------------------------- apply
+
+      function apply(ctx) {
+        var cleanups = []
+        var disposed = false
+
+        function addCleanup(fn) {
+          if (typeof fn === 'function') cleanups.push(fn)
+        }
+
+        function dispose() {
+          if (disposed) return
+          disposed = true
+          while (cleanups.length > 0) {
+            try { cleanups.pop()() } catch (error) { /* keep disposing */ }
+          }
+        }
+
+        function registry(name) {
+          try {
+            if (typeof ctx.get === 'function') return ctx.get(name)
+          } catch (error) { /* service not mounted */ }
+          return ctx[name]
+        }
+
+        var locale = registry('locale')
+        if (locale && typeof locale.register === 'function' && typeof locale.bind === 'function') {
+          localeSvc = locale
+          ctx.effect(function () {
+            var off = locale.register(NS, { zh: DICT.zh, en: DICT.en })
+            addCleanup(off)
+            return off
+          })
+        }
+
+        var t = function (key, params) {
+          if (localeSvc && typeof localeSvc.bind === 'function') {
+            try { return localeSvc.bind(NS)(key, params) } catch (error) { /* fall through */ }
+          }
+          return fill(DICT.zh[key] || key, params)
+        }
+
+        ctx.effect(function () {
+          var off = insertStyles(CSS)
+          addCleanup(off)
+          return off
+        })
+
+        // Optional integration: a host without better-sidebar must not crash.
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['betterSidebar'], function (scope) {
+            var sidebar = null
+            try {
+              sidebar = typeof scope.get === 'function' ? scope.get('betterSidebar') : null
+            } catch (error) { sidebar = null }
+            if (!sidebar || typeof sidebar.registerTab !== 'function') return
+            scope.effect(function () {
+              var off = sidebar.registerTab({
+                id: TAB_ID,
+                title: function () { return t('panel.title') },
+                description: function () { return t('panel.description') },
+                order: 60,
+                single: true,
+                component: LibraryPanel
+              })
+              addCleanup(off)
+              return off
+            })
+          })
+        }
+
+        // Settings page: lazily attached once the plugin-config slot exists.
+        if (ctx.slots && typeof ctx.slots.inject === 'function' && typeof ctx.slots.register === 'function') {
+          var slotOff = ctx.slots.inject('plugins.bundle.config', function () {
+            return ctx.slots.register({
+              name: 'plugins.bundle.config',
+              key: 'dsh-obsidian-knowledge-evo',
+              locale: NS
+            }, SettingsPage)
+          })
+          addCleanup(slotOff)
+        }
+
+        ctx.effect(function () { return dispose })
+
+        return dispose
+      }
+
+      return { inject: ['slots', 'locale'], apply: apply }
+    }
+  })
+})()

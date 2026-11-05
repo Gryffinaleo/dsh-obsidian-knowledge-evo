@@ -18,11 +18,12 @@ function walk(dir, suffix) {
 
 const sources = walk(join(root, 'src'), '.ts')
 const built = walk(join(root, 'dist'), '.js')
-assert.deepEqual(
-  built,
-  sources.map((f) => f.replace(/^src\//, 'dist/').replace(/\.ts$/, '.js')),
-  'dist/ must mirror src/',
-)
+// The browser half is a plain .js file copied verbatim by scripts/build.mjs.
+const clientSource = 'src/client.js'
+const hasClient = existsSync(join(root, clientSource))
+const expected = sources.map((f) => f.replace(/^src\//, 'dist/').replace(/\.ts$/, '.js'))
+if (hasClient) expected.push('dist/client.js')
+assert.deepEqual(built, expected.sort(), 'dist/ must mirror src/')
 
 for (const file of sources) {
   const source = readFileSync(join(root, file))
@@ -30,6 +31,14 @@ for (const file of sources) {
   assert.ok(source.equals(target), 'src/dist mismatch: ' + file)
   const checked = spawnSync(process.execPath, ['--input-type=module', '--check'], { input: source, encoding: 'utf8' })
   assert.equal(checked.status, 0, file + ': ' + checked.stderr)
+}
+
+if (hasClient) {
+  const source = readFileSync(join(root, clientSource))
+  const target = readFileSync(join(root, 'dist', 'client.js'))
+  assert.ok(source.equals(target), 'src/dist mismatch: ' + clientSource)
+  const checked = spawnSync(process.execPath, ['--input-type=module', '--check'], { input: source, encoding: 'utf8' })
+  assert.equal(checked.status, 0, clientSource + ': ' + checked.stderr)
 }
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
@@ -41,4 +50,4 @@ if (existsSync(skillPath)) {
   console.log('Installed governance SKILL version: OK (' + pkg.version + ')')
 }
 
-console.log('Syntax, src/dist and BUILD consistency: OK (' + sources.length + ' modules)')
+console.log('Syntax, src/dist and BUILD consistency: OK (' + sources.length + ' modules' + (hasClient ? ' + client.js' : '') + ')')
