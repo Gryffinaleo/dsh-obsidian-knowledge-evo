@@ -101,13 +101,19 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+# PyMuPDF writes "MuPDF error: ..." to stdout, so the result line carries a
+# marker that the caller searches for instead of parsing stdout as a whole.
+JSON_MARKER = "@@LIT_JSON@@"
+
+
 def emit(payload):
     """Write UTF-8 JSON regardless of the Windows console codepage."""
     try:
         sys.stdout.reconfigure(encoding='utf-8')
     except Exception:
         pass
-    json.dump(payload, sys.stdout, ensure_ascii=False)
+    sys.stdout.write(JSON_MARKER + json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))

@@ -105,7 +105,7 @@ export function runJson(pythonExe, script, args, options = {}) {
     })
     child.on('error', error => finish(false, error))
     child.on('close', code => {
-      const text = stdout.trim()
+      const text = extractPayload(stdout)
       if (!text) {
         finish(false, new Error('python 没有输出 JSON（exit=' + code + '）：' + stderr.slice(-400)))
         return
@@ -124,6 +124,28 @@ export function runJson(pythonExe, script, args, options = {}) {
       finish(true, parsed)
     })
   })
+}
+
+/** 与 py/common.py 的 JSON_MARKER 保持一致。 */
+export const JSON_MARKER = '@@LIT_JSON@@'
+
+/**
+ * 从 stdout 里取出结果 JSON。
+ *
+ * 不能直接 `JSON.parse(stdout)`：PyMuPDF 把损坏 PDF 的告警写在 **stdout**
+ * （`MuPDF error: syntax error: ...`），会排在 JSON 前面把它冲掉。脚本侧改成
+ * 输出一行带标记的 JSON，这里只取最后一个标记之后的内容；没有标记时退回整段
+ * 解析，兼容旧脚本。
+ */
+export function extractPayload(stdout) {
+  const text = String(stdout ?? '')
+  const at = text.lastIndexOf(JSON_MARKER)
+  if (at >= 0) {
+    const rest = text.slice(at + JSON_MARKER.length)
+    const line = rest.split('\n')[0].trim()
+    if (line) return line
+  }
+  return text.trim()
 }
 
 /** 探测某个解释器能否 import pymupdf 与 numpy。 */

@@ -12,18 +12,27 @@ import json
 import sys
 
 
+# The result line is prefixed so the caller can find it even when a library
+# writes its own chatter to stdout: PyMuPDF reports broken PDFs as
+# "MuPDF error: ..." on stdout, not stderr, and those lines used to sit in front
+# of the JSON and make it unparsable.  stderr is left untouched, so real
+# progress and warnings stay visible.
+JSON_MARKER = "@@LIT_JSON@@"
+
+
 def emit(payload: dict) -> None:
-    """Write UTF-8 JSON to stdout regardless of the Windows console codepage.
+    """Write one marker-prefixed UTF-8 JSON line to stdout.
 
     `sys.stdout.reconfigure` is the only portable way to escape the GBK default
-    on Chinese Windows, where `json.dump` with non-ASCII text would otherwise
-    raise UnicodeEncodeError halfway through the payload.
+    on Chinese Windows, where writing non-ASCII text would otherwise raise
+    UnicodeEncodeError halfway through the payload.
     """
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    json.dump(payload, sys.stdout, ensure_ascii=False)
+    sys.stdout.write(JSON_MARKER + json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
 
 def fail(message: str, code: int = 2) -> int:
