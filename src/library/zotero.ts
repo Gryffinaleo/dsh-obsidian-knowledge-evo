@@ -34,7 +34,39 @@ function withSignal(promiseFactory, timeoutMs = 30000) {
 }
 
 /**
+ * 面板服务的回包在不同版本/不同宿主上可能是三种形状之一：
+ *  - 裸视图 `{ items, total, ... }`（当前 dsh-zotero 的直接调用）；
+ *  - 信封 `{ ok:true, value:{ items, ... } }`；
+ *  - 错误信封 `{ ok:false, error:{ code, message } }`。
+ * 统一成裸视图；错误信封抛成带 `code` 的 Error，避免被当成"空页"吞掉。
+ * @param {unknown} result
+ */
+export function normalizeSearchResponse(result) {
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    if (result.ok === false) {
+      const detail = result.error
+      const message = typeof detail === 'string'
+        ? detail
+        : String(detail?.message ?? detail?.code ?? 'zoteroLibrary.search 返回失败')
+      const error = new Error(message)
+      const code = typeof detail === 'object' && detail !== null ? detail.code : null
+      if (typeof code === 'string' && code) error.code = code
+      throw error
+    }
+    if (result.ok === true && result.value && typeof result.value === 'object') return result.value
+  }
+  return result
+}
+
+function asCount(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0
+}
+
+/**
  * 把服务包成 `sync.ts` 需要的窄接口。
+ * `listItems({..., debug:true})` 额外回 `raw`（原始返回值）与 `ms`（耗时），
+ * 供 UI 的 Zotero 诊断块判断回包形状；普通同步路径不付这个开销。
  * @returns {null | {listItems:Function, itemDetail:Function, describe:Function}}
  */
 export function createZoteroReader(ctx) {
@@ -42,19 +74,41 @@ export function createZoteroReader(ctx) {
   if (!service) return null
   return {
     describe: () => 'zoteroLibrary',
-    async listItems({ offset = 0, limit = 100 } = {}) {
-      const result = await withSignal(signal => service.search({
-        scope: { kind: 'library' },
-        sort: 'dateModified',
-        direction: 'desc',
-        offset,
-        limit,
-        itemLevel: 'top',
-      }, signal))
+    async listItems({ offset = 0, limit = 100, timeoutMs = 30000, debug = false } = {}) {
+      // 上游 dsh-zotero 有 `Math.min(limit, config.maxSearchResults)` 这类夹取；
+      // 这里先把自己的分页参数收敛成合法正整数，别把 NaN/0 送进去。
+      const safeOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0
+      const safeLimit = Number.isInteger(limit) && limit > 0 ? limit : 100
+      const startedAt = Date.now()
+      let raw
+      try {
+        raw = await withSignal(signal => service.search({
+          scope: { kind: 'library' },
+          sort: 'dateModified',
+          direction: 'desc',
+          offset: safeOffset,
+          limit: safeLimit,
+          itemLevel: 'top',
+        }, signal), timeoutMs)
+      } catch (error) {
+        // 诊断需要看到"到底返回了什么"，把原始值挂在错误上。
+        if (debug && error && typeof error === 'object') {
+          try {
+            error.probe = { raw, ms: Date.now() - startedAt }
+          } catch {
+            // 冻结的 Error 挂不上就算了
+          }
+        }
+        throw error
+      }
+      const view = normalizeSearchResponse(raw)
+      const record = view && typeof view === 'object' && !Array.isArray(view) ? view : {}
+      const items = Array.isArray(record.items) ? record.items : []
       return {
-        items: result?.items ?? [],
-        total: Number(result?.total) || 0,
-        nextOffset: result?.nextOffset ?? null,
+        items,
+        total: asCount(record.total),
+        nextOffset: record.nextOffset ?? null,
+        ...(debug ? { raw, ms: Date.now() - startedAt } : {}),
       }
     },
     /** 条目详情：正文元数据 + 附件/笔记列表（各取第一页）。 */

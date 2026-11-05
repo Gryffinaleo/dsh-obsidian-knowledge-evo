@@ -15,7 +15,8 @@ import { basename, join } from 'node:path'
 import { activeIndex, listIndexes, readDocs } from './index-store.js'
 import { listModels } from './pipeline.js'
 import { LIBRARY_DEFAULTS, readSettingsOverride, resolveLibrarySettings, writeSettingsOverride } from './settings.js'
-import { describeState } from './state.js'
+import { describeState, updateState } from './state.js'
+import { MISSING_SERVICE_HINT, createZoteroReader } from './zotero.js'
 
 // 覆盖文件的读写住在 settings.ts（解析设置时同一处消费），这里按契约再导出一次。
 export { readSettingsOverride, writeSettingsOverride }
@@ -33,6 +34,13 @@ export const TREND_KEEP = 2000
 export const TREND_RETURN = 180
 /** 模型列表缓存时长（Ollama 的 /api/tags 不必每次轮询都打一遍）。 */
 export const MODELS_TTL_MS = 60000
+/** OCR 速率/推进判定窗口：最近 30 个采样点、15 分钟无增长算停、最近一小时算页/小时。 */
+export const OCR_RATE_WINDOW = 30
+export const OCR_ACTIVE_MS = 15 * 60 * 1000
+export const OCR_ADVANCE_WINDOW_MS = 60 * 60 * 1000
+/** Zotero 服务探测结果缓存时长（面板每 3 秒轮询，探测不能每次真跑）。 */
+export const ZOTERO_DIAG_TTL_MS = 60000
+const MISSING_SERVICE_SHORT = '未启用 dsh-zotero 的 library 组件（插件管理器 → dsh-zotero → 组件 library）'
 
 const ACTIONS = Object.freeze(['sync', 'index', 'pause', 'resume'])
 const EMPTY_MODELS = Object.freeze({ vision: Object.freeze([]), embedding: Object.freeze([]) })
@@ -215,19 +223,59 @@ export function countOcrCachePages(libraryDir) {
 }
 
 /**
- * 用最近两个趋势采样点估算 OCR 速度：样本不足或没有新增页时返回 null。
+ * 用最近最多 30 个采样点里的所有正增量（ΔocrPages>0）估算 OCR 速度，取中位数。
+ * 单个采样点的一次跳跃（补跑、进程重启）会被中位数稀释；正增量不足 2 个返回 null。
  * secPerPage 取一位小数；etaHours = pendingPages * secPerPage / 3600，同样一位小数。
  */
 export function estimateOcrSpeed(rows, pendingPages) {
-  if (!Array.isArray(rows) || rows.length < 2) return { secPerPage: null, etaHours: null }
-  const previous = rows[rows.length - 2]
-  const last = rows[rows.length - 1]
-  const seconds = (Number(last.t) - Number(previous.t)) / 1000
-  const donePages = Number(last.ocrPages) - Number(previous.ocrPages)
-  if (!(seconds > 0) || !(donePages > 0)) return { secPerPage: null, etaHours: null }
-  const secPerPage = Math.round((seconds / donePages) * 10) / 10
+  const samples = Array.isArray(rows) ? rows.slice(-OCR_RATE_WINDOW) : []
+  const rates = []
+  for (let index = 1; index < samples.length; index += 1) {
+    const seconds = (Number(samples[index].t) - Number(samples[index - 1].t)) / 1000
+    const donePages = Number(samples[index].ocrPages) - Number(samples[index - 1].ocrPages)
+    if (seconds > 0 && donePages > 0) rates.push(seconds / donePages)
+  }
+  if (rates.length < 2) return { secPerPage: null, etaHours: null }
+  rates.sort((a, b) => a - b)
+  const middle = rates.length / 2
+  const median = rates.length % 2 === 1
+    ? rates[(rates.length - 1) / 2]
+    : (rates[middle - 1] + rates[middle]) / 2
+  const secPerPage = Math.round(median * 10) / 10
   const etaHours = Math.round(((Number(pendingPages) || 0) * secPerPage / 3600) * 10) / 10
   return { secPerPage, etaHours }
+}
+
+/**
+ * 判断 OCR 是否真的在推进：最近一次 ocrPages 增长发生在 15 分钟内才算 running。
+ * 同时给出最近推进时间与最近一小时的页/小时（样本不足给 null）。
+ * @returns {{running:boolean, lastAdvanceAt:string|null, advancePerHour:number|null}}
+ */
+export function analyzeOcrProgress(rows, now = Date.now()) {
+  const samples = Array.isArray(rows) ? rows : []
+  let lastAdvance = null
+  for (let index = samples.length - 1; index > 0; index -= 1) {
+    if (Number(samples[index].ocrPages) > Number(samples[index - 1].ocrPages)) {
+      lastAdvance = Number(samples[index].t)
+      break
+    }
+  }
+  const running = lastAdvance !== null && now - lastAdvance <= OCR_ACTIVE_MS
+  const windowStart = now - OCR_ADVANCE_WINDOW_MS
+  const recent = samples.filter(row => Number(row.t) >= windowStart)
+  let advancePerHour = null
+  if (recent.length >= 2) {
+    const first = recent[0]
+    const last = recent[recent.length - 1]
+    const hours = (Number(last.t) - Number(first.t)) / 3600000
+    const pages = Number(last.ocrPages) - Number(first.ocrPages)
+    if (hours > 0 && pages >= 0) advancePerHour = Math.round((pages / hours) * 10) / 10
+  }
+  return {
+    running,
+    lastAdvanceAt: lastAdvance === null ? null : new Date(lastAdvance).toISOString(),
+    advancePerHour,
+  }
 }
 
 let modelsCache = { at: 0, value: EMPTY_MODELS }
@@ -259,6 +307,81 @@ export async function cachedModels(settings) {
   }
 }
 
+/** 把任意返回值压成一行诊断样本：JSON 化后截前 300 字符。 */
+function sampleOf(value) {
+  try {
+    const text = JSON.stringify(value)
+    return typeof text === 'string' ? text.slice(0, 300) : ''
+  } catch {
+    return ''
+  }
+}
+
+let zoteroDiagCache = { at: 0, value: null }
+
+/** 清空 Zotero 诊断缓存（测试用；下一轮还会自然过期）。 */
+export function resetZoteroDiagCache() {
+  zoteroDiagCache = { at: 0, value: null }
+}
+
+/**
+ * 探一次 Zotero 服务：`service` 缺失、`listItems` 报错、或返回空页时，都要能说明原因。
+ * 结果缓存 60 秒（面板每 3 秒轮询）。绝不抛。
+ *
+ * `probe.sample` 是 `service.search` 原始返回值前 300 字符——镜像同步为 0 时，
+ * 靠它区分"回包形状不对 / 权限或超时 / 确实空库"。
+ * @param {object} ctx 插件上下文
+ * @returns {Promise<{service:'ok'|'missing', probe:object, checkedAt:string}>}
+ */
+export async function probeZotero(ctx) {
+  const now = Date.now()
+  if (zoteroDiagCache.value && now - zoteroDiagCache.at < ZOTERO_DIAG_TTL_MS) return zoteroDiagCache.value
+  const checkedAt = new Date().toISOString()
+  const missingHint = MISSING_SERVICE_HINT.split('，')[0] || MISSING_SERVICE_SHORT
+  let value
+  const reader = attempt(() => createZoteroReader(ctx), null)
+  if (!reader) {
+    value = {
+      service: 'missing',
+      probe: { total: null, items: null, error: missingHint, sample: '', ms: null, errorCode: null },
+      checkedAt,
+    }
+  } else {
+    const startedAt = Date.now()
+    try {
+      const page = await reader.listItems({ offset: 0, limit: 3, timeoutMs: 8000, debug: true })
+      value = {
+        service: 'ok',
+        probe: {
+          total: page.total,
+          items: page.items.length,
+          error: null,
+          sample: sampleOf(page.raw),
+          ms: page.ms ?? Date.now() - startedAt,
+          errorCode: null,
+        },
+        checkedAt,
+      }
+    } catch (error) {
+      const info = error && typeof error === 'object' && error.probe ? error.probe : {}
+      value = {
+        service: 'ok',
+        probe: {
+          total: null,
+          items: null,
+          error: errorText(error),
+          sample: sampleOf(info.raw),
+          ms: Number.isFinite(info.ms) ? info.ms : Date.now() - startedAt,
+          errorCode: typeof error?.code === 'string' && error.code ? error.code : null,
+        },
+        checkedAt,
+      }
+    }
+  }
+  zoteroDiagCache = { at: now, value }
+  return value
+}
+
 /** 当前活动索引 + docs.jsonl 汇总出的 index 视图（契约里的 index 字段）。 */
 function indexView(controller) {
   const baseDir = controller?.baseDir
@@ -287,8 +410,10 @@ function indexView(controller) {
 /**
  * 按契约组装 Snapshot。导出出来便于单测：临时目录伪造 docs.jsonl / ocr-cache / metrics.jsonl，
  * 断言各字段与数值，不依赖真实用户目录。
+ * @param {object} controller
+ * @param {{ctx?:object}} [options] 用于 Zotero 服务诊断（缺省时诊断显示 service:'missing'）
  */
-export async function buildSnapshot(controller) {
+export async function buildSnapshot(controller, options = {}) {
   const settings = attempt(() => controller?.settings, {})
   const safeSettings = isPlainObject(settings) ? settings : {}
   const current = attempt(() => (typeof controller?.state === 'function' ? controller.state() : controller?.state), {})
@@ -296,7 +421,6 @@ export async function buildSnapshot(controller) {
   const libraryDir = controller?.libraryDir
   const rawBusy = controller?.busy ?? null
   const busy = typeof rawBusy === 'string' ? rawBusy : null
-  const busyText = busy ?? ''
 
   const { index, docs } = indexView(controller)
   const pendingPages = docs.reduce((sum, doc) => sum + toCount(doc?.needsOcr), 0)
@@ -304,8 +428,7 @@ export async function buildSnapshot(controller) {
   const donePages = countOcrCachePages(libraryDir)
   const metrics = readMetrics(libraryDir)
   const ocrSpeed = estimateOcrSpeed(metrics, pendingPages)
-  // OCR 与建索引共用同一个 busy 通道；写库同步时不算在 OCR 头上。
-  const running = busyText.includes('index') || busyText.includes('索引')
+  const ocrProgress = analyzeOcrProgress(metrics, Date.now())
 
   const at = new Date().toISOString()
   const trend = sampleMetrics(libraryDir, {
@@ -316,6 +439,7 @@ export async function buildSnapshot(controller) {
     pendingPages,
   })
   const models = await cachedModels(safeSettings)
+  const zoteroDiag = await probeZotero(options?.ctx ?? null)
 
   return {
     at,
@@ -330,6 +454,9 @@ export async function buildSnapshot(controller) {
       lastSyncAt: state.lastRunAt ?? null,
     },
     busy,
+    // 动作结果：act 启动时写 lastAction，后台任务结束时写 lastActionResult。
+    lastAction: isPlainObject(state.lastAction) ? state.lastAction : null,
+    lastActionResult: isPlainObject(state.lastActionResult) ? state.lastActionResult : null,
     index,
     ocr: {
       pendingPages,
@@ -337,28 +464,80 @@ export async function buildSnapshot(controller) {
       pendingDocs,
       secPerPage: ocrSpeed.secPerPage,
       etaHours: ocrSpeed.etaHours,
-      running,
+      // running 看"最近 15 分钟内 ocrPages 有没有真增长"，而不是靠 busy 猜。
+      running: ocrProgress.running,
+      lastAdvanceAt: ocrProgress.lastAdvanceAt,
+      advancePerHour: ocrProgress.advancePerHour,
     },
     trend: trend.slice(-TREND_RETURN),
     settings: settingsView(safeSettings),
     models,
+    zoteroDiag,
   }
 }
 
-/** 后台跑同步/建索引：立刻返回，结果只记日志（进度由客户端轮询 state）。 */
+/** 把动作结果收敛成客户端能直接展示的摘要（sync 看镜像计数，index 看处理数）。 */
+function summarizeResult(kind, result) {
+  const value = isPlainObject(result) ? result : {}
+  if (kind === 'sync') {
+    return {
+      total: toCount(value.total),
+      mirrored: toCount(value.mirrored ?? value.synced),
+      unchanged: toCount(value.unchanged),
+      skipped: toCount(value.skipped),
+      failed: toCount(value.failed),
+      trashed: toCount(value.trashed),
+      seconds: toCount(value.seconds),
+    }
+  }
+  return {
+    processed: toCount(value.processed),
+    skipped: toCount(value.skipped),
+    failed: toCount(value.failed),
+    chunks: toCount(value.chunks),
+    pages: toCount(value.pages),
+    seconds: toCount(value.seconds),
+  }
+}
+
+/** 动作记录写进 library state；写失败只影响展示，绝不能影响任务本身。 */
+function recordAction(controller, patch) {
+  try {
+    updateState(controller?.libraryDir, patch)
+  } catch {
+    // 状态文件写不进去时，任务照常跑
+  }
+}
+
+/**
+ * 后台跑同步/建索引：立刻返回，不阻塞请求。
+ * 启动时写 `lastAction`，结束时写 `lastActionResult`，客户端轮询 Snapshot 就能看到结果。
+ */
 function startTask(controller, kind) {
   const runner = kind === 'sync' ? controller?.runSync : controller?.runIndex
   if (typeof runner !== 'function') return false
+  recordAction(controller, { lastAction: { action: kind, startedAt: new Date().toISOString() } })
+  let task
   try {
-    const task = Promise.resolve(runner.call(controller, {}))
-    task.then(result => {
-      if (result && result.ok === false && result.error) warn(kind + ' 失败：' + result.error)
-    }, error => warn(kind + ' 失败：' + errorText(error)))
-    return true
+    task = Promise.resolve(runner.call(controller, {}))
   } catch (error) {
+    recordAction(controller, { lastActionResult: { ok: false, error: errorText(error) } })
     warn(kind + ' 启动失败：' + errorText(error))
     return false
   }
+  task.then(result => {
+    if (result && result.ok === false) {
+      const message = String(result.error ?? '未知错误')
+      recordAction(controller, { lastActionResult: { ok: false, error: message } })
+      warn(kind + ' 失败：' + message)
+      return
+    }
+    recordAction(controller, { lastActionResult: { ok: true, summary: summarizeResult(kind, result) } })
+  }, error => {
+    recordAction(controller, { lastActionResult: { ok: false, error: errorText(error) } })
+    warn(kind + ' 失败：' + errorText(error))
+  })
+  return true
 }
 
 async function handleAct(controller, req) {
@@ -464,7 +643,7 @@ export function registerUiRoutes(controller, ctx) {
     }
   }
 
-  const stateHandler = safeHandler(async () => okEnvelope(await buildSnapshot(controller)))
+  const stateHandler = safeHandler(async () => okEnvelope(await buildSnapshot(controller, { ctx })))
   const actHandler = safeHandler(req => handleAct(controller, req))
   const settingsHandler = safeHandler(req => handleSettings(controller, req))
   const modelsHandler = safeHandler(async () => okEnvelope(await cachedModels(currentSettingsOf(controller))))

@@ -44,8 +44,9 @@ function seedLibrary() {
   for (const name of ['a.md', 'b.md', 'c.md']) writeFileSync(join(libraryDir, 'ocr-cache', name), 'page', 'utf8')
   const now = Date.now()
   writeFileSync(join(libraryDir, 'metrics.jsonl'), [
-    JSON.stringify({ t: now - 660000, docs: 1, chunks: 10, ocrPages: 10, pendingPages: 20 }),
-    JSON.stringify({ t: now - 600000, docs: 2, chunks: 30, ocrPages: 12, pendingPages: 15 }),
+    JSON.stringify({ t: now - 720000, docs: 1, chunks: 10, ocrPages: 0, pendingPages: 20 }),
+    JSON.stringify({ t: now - 660000, docs: 1, chunks: 10, ocrPages: 1, pendingPages: 18 }),
+    JSON.stringify({ t: now - 600000, docs: 2, chunks: 30, ocrPages: 2, pendingPages: 15 }),
   ].join('\n') + '\n', 'utf8')
   return { vault, libraryDir, baseDir, now }
 }
@@ -195,17 +196,29 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
       updatedAt: '2025-11-05T01:54:00.000Z',
     })
     // pendingPages = 10+5；donePages = ocr-cache 下 3 个 .md；
-    // secPerPage = 60 秒 / 2 页 = 30；etaHours = 15*30/3600 = 0.125 → 0.1
-    assert.deepEqual(snapshot.ocr, {
+    // 正增量 3 个（0→1、1→2 各 60 秒；2→3 是本次调用追加的采样）→ 中位数 60 秒/页；
+    // etaHours = 15*60/3600 = 0.25 → 0.3
+    assert.deepEqual({
+      pendingPages: snapshot.ocr.pendingPages,
+      donePages: snapshot.ocr.donePages,
+      pendingDocs: snapshot.ocr.pendingDocs,
+      secPerPage: snapshot.ocr.secPerPage,
+      etaHours: snapshot.ocr.etaHours,
+      running: snapshot.ocr.running,
+    }, {
       pendingPages: 15,
       donePages: 3,
       pendingDocs: 2,
-      secPerPage: 30,
-      etaHours: 0.1,
-      running: false,
+      secPerPage: 60,
+      etaHours: 0.3,
+      running: true,
     })
+    assert.match(snapshot.ocr.lastAdvanceAt, /^\d{4}-\d{2}-\d{2}T/)
+    assert.ok(snapshot.ocr.advancePerHour > 0)
+    // Zotero 服务不可达（假控制器没给 ctx）→ 诊断块存在且标 missing
+    assert.equal(snapshot.zoteroDiag.service, 'missing')
     // 最近两条采样距今 >60 秒，所以 state 调用会追加一条
-    assert.equal(snapshot.trend.length, 3)
+    assert.equal(snapshot.trend.length, 4)
     const latest = snapshot.trend[snapshot.trend.length - 1]
     assert.equal(latest.docs, 2)
     assert.equal(latest.chunks, 42)
@@ -226,7 +239,7 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
     // 60 秒内再次 state：趋势不重复追加；busy='index' 时 running 为真
     controller.busy = 'index'
     const second = await buildSnapshot(controller)
-    assert.equal(second.trend.length, 3)
+    assert.equal(second.trend.length, 4)
     assert.equal(second.ocr.running, true)
   } finally {
     rmSync(fixture.vault, { recursive: true, force: true })
@@ -253,7 +266,8 @@ test('Snapshot：没有索引时 index 退化为 0 / null', async () => {
       name: null, count: 0, docs: 0, pages: 0, mb: 0, dim: 0, model: null, updatedAt: null,
     })
     assert.deepEqual(snapshot.ocr, {
-      pendingPages: 0, donePages: 0, pendingDocs: 0, secPerPage: null, etaHours: null, running: false,
+      pendingPages: 0, donePages: 0, pendingDocs: 0, secPerPage: null, etaHours: null,
+      running: false, lastAdvanceAt: null, advancePerHour: null,
     })
     // 空库也会写入第一条趋势采样
     assert.equal(snapshot.trend.length, 1)
