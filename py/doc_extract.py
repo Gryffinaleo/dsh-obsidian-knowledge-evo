@@ -59,10 +59,7 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
         body = page_text(page).strip()
         source = "text"
         low_text = len(body) < min_text_chars
-        if low_text:
-            # Counted even when OCR is disabled: this is what tells a later pass
-            # which documents still need the expensive treatment.
-            needs_ocr += 1
+        page_ocr_failed = False
         if low_text and use_ocr:
             key = ocr_mod.cache_key(digest, page_no, model, prompt, dpi)
             cache_path = os.path.join(ocr_cache, key + ".md")
@@ -75,6 +72,7 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
                     raw, _, _ = ocr_mod.ocr_page(host, model, pix.tobytes("png"), prompt, num_ctx, timeout)
                 except Exception as exc:  # noqa: BLE001 - one bad page must not kill the document
                     failed += 1
+                    page_ocr_failed = True
                     print("[extract] p%d OCR 失败: %s" % (page_no, exc), file=sys.stderr)
                     raw = ""
                 os.makedirs(ocr_cache, exist_ok=True)
@@ -85,6 +83,13 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
             ocr_pages += 1
         elif source == "text":
             text_pages += 1
+        # needsOcr 记的是"这一遍之后仍然缺文本、下次还得再来"的页数：
+        #  - OCR 关着：缺就算；
+        #  - OCR 开着但这一页失败：算，下次重试；
+        #  - OCR 开着且真的跑过（含缓存命中）：不算，否则 --ocr-pending 会永远选中同一篇、
+        #    面板上的"待处理页"也永远不动。
+        if low_text and (not use_ocr or page_ocr_failed):
+            needs_ocr += 1
         rows.append({"page": page_no, "text": body, "source": source, "chars": len(body)})
         if page_no % 25 == 0:
             print("[extract] %d/%d 页 (ocr=%d)" % (page_no, limit, ocr_pages), file=sys.stderr)
