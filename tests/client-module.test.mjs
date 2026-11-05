@@ -189,3 +189,76 @@ test('apply survives a host without betterSidebar', () => {
   assert.equal(calls.tabs.length, 0)
   assert.equal(calls.slots.length, 1, 'the settings page does not depend on better-sidebar')
 })
+
+test('fmtEta(null)=— 且趋势/动作摘要纯函数行为正确', () => {
+  const spec = loadClientModule(readClient())
+  const module = spec.factory(() => FakeReact)
+  assert.ok(module.__test && typeof module.__test === 'object', 'factory should expose __test helpers')
+  const t = (key) => key
+  const { fmtEta, fmtRate, trendSummary, actionSummaryText } = module.__test
+
+  // 用户实际看到的"预计剩余 1 分钟"根因：Number(null) === 0。
+  assert.equal(fmtEta(null, t), '—')
+  assert.equal(fmtEta(undefined, t), '—')
+  assert.equal(fmtEta(0, t), '—')
+  assert.equal(fmtEta(1.5, t), '1.5 unit.hour')
+  assert.equal(fmtEta(0.5, t), '30 unit.min')
+  assert.equal(fmtRate(null, t), '—')
+  assert.equal(fmtRate(0, t), '—')
+
+  // 趋势：OCR 页数全段不变 → flat（不画平线）；有变化时给两端 min/max。
+  const flat = trendSummary([{ ocrPages: 3 }, { ocrPages: 3 }, { ocrPages: 3 }], 'ocrPages')
+  assert.equal(flat.flat, true)
+  assert.equal(flat.min, 3)
+  assert.equal(flat.max, 3)
+  const rising = trendSummary([{ ocrPages: 3 }, { ocrPages: 5 }, { ocrPages: 8 }], 'ocrPages')
+  assert.equal(rising.flat, false)
+  assert.deepEqual(rising.values, [3, 5, 8])
+  assert.equal(rising.min, 3)
+  assert.equal(rising.max, 8)
+  assert.equal(trendSummary([], 'ocrPages').flat, false)
+
+  // 动作结果摘要：sync 看镜像/跳过/失败，index 看处理/分块；取不到的项不显示。
+  const dict = {
+    'result.mirror': '镜像 {n} 篇',
+    'result.skip': '跳过 {n}',
+    'result.fail': '失败 {n}',
+    'result.processed': '处理 {n} 篇',
+    'result.chunks': '分块 {n}',
+    'result.failed': '失败'
+  }
+  const tt = (key) => dict[key] || key
+  assert.equal(
+    actionSummaryText({ action: 'sync' }, { ok: true, summary: { mirrored: 12, skipped: 3, failed: 0 } }, tt),
+    '镜像 12 篇 / 跳过 3 / 失败 0'
+  )
+  assert.equal(
+    actionSummaryText({ action: 'index' }, { ok: true, summary: { processed: 5, chunks: 40 } }, tt),
+    '处理 5 篇 / 分块 40'
+  )
+  assert.equal(actionSummaryText({ action: 'sync' }, { ok: false, error: 'boom' }, tt), 'boom')
+  assert.equal(actionSummaryText({ action: 'sync' }, null, tt), '')
+})
+
+test('client 文案与趋势指标：OCR 页数趋势 / 未运行提示 / Zotero 诊断行', () => {
+  const source = readClient()
+  assert.ok(source.includes("pick: 'ocrPages'"), 'trend must plot trend[].ocrPages')
+  assert.ok(!source.includes("chunkSum > 0 ? 'chunks' : 'docs'"), 'old chunks/docs pick must be gone')
+
+  const spec = loadClientModule(source)
+  const module = spec.factory(() => FakeReact)
+  const { ctx, calls } = makeCtx()
+  module.apply(ctx)
+  const zh = calls.locales[0].dict.zh
+  const en = calls.locales[0].dict.en
+
+  assert.equal(zh['trend.title'], 'OCR 已完成页数趋势')
+  assert.match(zh['trend.legend'], /每 60 秒一个采样点/)
+  assert.match(zh['trend.flat'], /没有变化/)
+  assert.match(zh['trend.empty'], /采样点不足/)
+  assert.match(zh['ocr.notRunning'], /OCR 未在运行/)
+  assert.match(zh['zoteroDiag.ok'], /total=\{total\}/)
+  assert.match(zh['zoteroDiag.missing'], /未就绪/)
+  assert.equal(typeof en['trend.title'], 'string')
+  assert.equal(typeof en['ocr.notRunning'], 'string')
+})

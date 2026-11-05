@@ -324,16 +324,39 @@ export function resetZoteroDiagCache() {
   zoteroDiagCache = { at: 0, value: null }
 }
 
+/** 诊断落盘路径：`<libraryDir>/zotero-diag.json`（`scripts/diagnose-zotero.mjs` 读它）。 */
+export function zoteroDiagPath(libraryDir) {
+  return join(String(libraryDir ?? ''), 'zotero-diag.json')
+}
+
+/**
+ * 把最近一次探测结果落盘。命令行走不了运行中的 host，只能读这份快照；
+ * 写失败只影响诊断脚本，绝不影响 state 请求。
+ */
+function persistZoteroDiag(libraryDir, diag) {
+  if (!libraryDir) return
+  try {
+    mkdirSync(libraryDir, { recursive: true })
+    const file = zoteroDiagPath(libraryDir)
+    const tmp = file + '.tmp'
+    writeFileSync(tmp, JSON.stringify({ ...diag, wroteAt: new Date().toISOString() }, null, 2) + '\n', 'utf8')
+    renameSync(tmp, file)
+  } catch {
+    // 诊断快照写不进去不影响主流程
+  }
+}
+
 /**
  * 探一次 Zotero 服务：`service` 缺失、`listItems` 报错、或返回空页时，都要能说明原因。
- * 结果缓存 60 秒（面板每 3 秒轮询）。绝不抛。
+ * 结果缓存 60 秒（面板每 3 秒轮询），每次真探测后落盘一份 `zotero-diag.json`。绝不抛。
  *
  * `probe.sample` 是 `service.search` 原始返回值前 300 字符——镜像同步为 0 时，
  * 靠它区分"回包形状不对 / 权限或超时 / 确实空库"。
  * @param {object} ctx 插件上下文
+ * @param {string} [libraryDir] 运行期目录；给了才落盘诊断快照
  * @returns {Promise<{service:'ok'|'missing', probe:object, checkedAt:string}>}
  */
-export async function probeZotero(ctx) {
+export async function probeZotero(ctx, libraryDir) {
   const now = Date.now()
   if (zoteroDiagCache.value && now - zoteroDiagCache.at < ZOTERO_DIAG_TTL_MS) return zoteroDiagCache.value
   const checkedAt = new Date().toISOString()
@@ -379,6 +402,7 @@ export async function probeZotero(ctx) {
     }
   }
   zoteroDiagCache = { at: now, value }
+  persistZoteroDiag(libraryDir, value)
   return value
 }
 
@@ -439,7 +463,7 @@ export async function buildSnapshot(controller, options = {}) {
     pendingPages,
   })
   const models = await cachedModels(safeSettings)
-  const zoteroDiag = await probeZotero(options?.ctx ?? null)
+  const zoteroDiag = await probeZotero(options?.ctx ?? null, libraryDir)
 
   return {
     at,

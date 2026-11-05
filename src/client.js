@@ -52,16 +52,44 @@
           'ocr.rate': '速率',
           'ocr.eta': '预计剩余',
           'ocr.unknown': '未知',
+          'ocr.notRunning': 'OCR 未在运行 —— 点『立即建索引（补 OCR）』拉起',
+          'ocr.live': '最近推进 {time} · 约 {rate} 页/小时',
+          'ocr.liveUnknown': '最近推进 {time} · 速率未知',
           'unit.perPage': '秒/页',
           'unit.day': '天',
           'unit.hour': '小时',
           'unit.min': '分钟',
           'unit.chunk': '块',
           'unit.doc': '篇',
-          'trend.title': '增长趋势',
-          'trend.empty': '还没有趋势采样（每分钟最多一个点）',
-          'trend.legend': '最近 {n} 个采样点',
+          'trend.title': 'OCR 已完成页数趋势',
+          'trend.empty': '采样点不足（每分钟最多一个点，稍后再看）',
+          'trend.legend': '每 60 秒一个采样点 · 最近 {n} 个点',
+          'trend.flat': '最近 {n} 个采样点内这个指标没有变化',
+          'trend.min': '最低 {v}',
+          'trend.max': '最高 {v}',
+          'rel.justNow': '刚刚',
+          'rel.minutes': '{n} 分钟前',
+          'rel.hours': '{n} 小时前',
           'busy': '当前任务：{msg}',
+          'busy.index': '正在建索引/向量化…',
+          'busy.sync': '正在同步镜像…',
+          'lastAction.title': '上次操作',
+          'act.sync': '立即同步',
+          'act.index': '立即建索引',
+          'act.pause': '暂停',
+          'act.resume': '恢复',
+          'result.ok': '完成',
+          'result.failed': '失败',
+          'result.mirror': '镜像 {n} 篇',
+          'result.skip': '跳过 {n}',
+          'result.fail': '失败 {n}',
+          'result.processed': '处理 {n} 篇',
+          'result.chunks': '分块 {n}',
+          'result.retry': '重试',
+          'zoteroDiag.ok': 'Zotero 服务：正常 · 探测 total={total} items={items} · {ms} ms',
+          'zoteroDiag.missing': 'Zotero 服务：未就绪 —— {error}',
+          'zoteroDiag.shape': '探测能读到 total 却取不到条目，同步适配层有问题',
+          'zoteroDiag.sample': '原始返回片段（前 300 字符）',
           'recent.event': '最近事件',
           'recent.sync': '最近同步',
           'recent.never': '从未',
@@ -127,16 +155,44 @@
           'ocr.rate': 'Rate',
           'ocr.eta': 'Time left',
           'ocr.unknown': 'unknown',
+          'ocr.notRunning': 'OCR is not running — click "Index now (catch up OCR)" to start it',
+          'ocr.live': 'Last progress {time} · about {rate} pages/hour',
+          'ocr.liveUnknown': 'Last progress {time} · rate unknown',
           'unit.perPage': 's/page',
           'unit.day': 'd',
           'unit.hour': 'h',
           'unit.min': 'min',
           'unit.chunk': 'chunks',
           'unit.doc': 'docs',
-          'trend.title': 'Growth',
-          'trend.empty': 'No trend samples yet (at most one per minute)',
-          'trend.legend': 'Last {n} samples',
+          'trend.title': 'OCR completed pages',
+          'trend.empty': 'Not enough samples yet (at most one per minute, check back later)',
+          'trend.legend': 'One sample every 60 s · last {n} points',
+          'trend.flat': 'This metric did not change across the last {n} samples',
+          'trend.min': 'min {v}',
+          'trend.max': 'max {v}',
+          'rel.justNow': 'just now',
+          'rel.minutes': '{n} min ago',
+          'rel.hours': '{n} h ago',
           'busy': 'Current task: {msg}',
+          'busy.index': 'Building index / embeddings…',
+          'busy.sync': 'Mirroring library…',
+          'lastAction.title': 'Last action',
+          'act.sync': 'Sync now',
+          'act.index': 'Index now',
+          'act.pause': 'Pause',
+          'act.resume': 'Resume',
+          'result.ok': 'done',
+          'result.failed': 'failed',
+          'result.mirror': 'mirrored {n}',
+          'result.skip': 'skipped {n}',
+          'result.fail': 'failed {n}',
+          'result.processed': 'processed {n}',
+          'result.chunks': 'chunks {n}',
+          'result.retry': 'Retry',
+          'zoteroDiag.ok': 'Zotero service: OK · probe total={total} items={items} · {ms} ms',
+          'zoteroDiag.missing': 'Zotero service: not ready — {error}',
+          'zoteroDiag.shape': 'Probe reads a total but returns no items — the sync adapter shape is wrong',
+          'zoteroDiag.sample': 'Raw response snippet (first 300 chars)',
           'recent.event': 'Last event',
           'recent.sync': 'Last sync',
           'recent.never': 'never',
@@ -212,6 +268,8 @@
         '.oke-spark{display:block;width:100%;height:52px}',
         '.oke-spark-base{stroke:var(--dsw-alias-border-l1);stroke-width:1}',
         '.oke-spark-line{fill:none;stroke:var(--dsw-alias-brand-primary);stroke-width:1.5}',
+        '.oke-spark-wrap{display:flex;flex-direction:column;gap:2px}',
+        '.oke-spark-meta{display:flex;justify-content:space-between;gap:8px;color:var(--dsw-alias-label-secondary);font-size:10px;font-variant-numeric:tabular-nums}',
         '.oke-bar{height:6px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);overflow:hidden}',
         '.oke-bar-fill{height:100%;background:var(--dsw-alias-brand-primary);border-radius:999px;transition:width .3s ease}',
         '.oke-bar-meta{display:flex;justify-content:space-between;gap:8px;color:var(--dsw-alias-label-secondary);font-size:10px;font-variant-numeric:tabular-nums}',
@@ -223,6 +281,16 @@
         '.oke-msg{color:var(--dsw-alias-state-success-primary);font-size:11px;overflow-wrap:anywhere}',
         '.oke-muted{color:var(--dsw-alias-label-secondary);font-size:11px}',
         '.oke-hint{color:var(--dsw-alias-label-secondary);font-size:11px;overflow-wrap:anywhere;word-break:break-all}',
+        '.oke-warn{border:1px solid var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 10%,transparent);color:var(--dsw-alias-state-warn-primary);border-radius:6px;padding:4px 7px;font-size:11px}',
+        '.oke-ocr-live{color:var(--dsw-alias-state-success-primary);font-size:11px;font-variant-numeric:tabular-nums}',
+        '.oke-result-ok{color:var(--dsw-alias-state-success-primary)}',
+        '.oke-result-failed{color:var(--dsw-alias-state-error-primary)}',
+        '.oke-result-text{font-size:11px;overflow-wrap:anywhere}',
+        '.oke-result-error{color:var(--dsw-alias-state-error-primary);font-size:11px;overflow-wrap:anywhere}',
+        '.oke-diag{display:flex;flex-direction:column;gap:3px;border-top:1px dashed var(--dsw-alias-border-l1);padding-top:6px;margin-top:2px}',
+        '.oke-details{font-size:11px;color:var(--dsw-alias-label-secondary)}',
+        '.oke-details summary{cursor:pointer;font-size:11px}',
+        '.oke-pre{margin:4px 0 0;padding:6px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;line-height:1.4;white-space:pre-wrap;word-break:break-all;max-height:140px;overflow:auto;user-select:text}',
         '.oke-settings{box-sizing:border-box;display:flex;flex-direction:column;gap:14px;max-width:880px;padding:4px 2px 18px;color:var(--dsw-alias-label-primary);font-size:12px}',
         '.oke-settings-head h3{margin:0 0 2px;font-size:14px;font-weight:600}',
         '.oke-settings-head p{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px}',
@@ -288,8 +356,10 @@
       }
 
       function fmtEta(hours, t) {
+        // Number(null) 是 0，必须先挡掉 null/undefined，否则会显示"预计剩余 1 分钟"。
+        if (hours === null || hours === undefined) return '—'
         var n = Number(hours)
-        if (!Number.isFinite(n) || n < 0) return '—'
+        if (!Number.isFinite(n) || n <= 0) return '—'
         if (n >= 24) return (n / 24).toFixed(1) + ' ' + t('unit.day')
         if (n >= 1) return n.toFixed(1) + ' ' + t('unit.hour')
         return Math.max(1, Math.round(n * 60)) + ' ' + t('unit.min')
@@ -300,6 +370,57 @@
         var date = new Date(iso)
         if (isNaN(date.getTime())) return String(iso)
         return date.toLocaleString()
+      }
+
+      /** 相对时间："刚刚 / N 分钟前 / N 小时前"，超过一天退回绝对时间。 */
+      function fmtRelative(iso, t) {
+        if (!iso) return t('recent.never')
+        var date = new Date(iso)
+        if (isNaN(date.getTime())) return String(iso)
+        var diff = Date.now() - date.getTime()
+        if (!Number.isFinite(diff)) return String(iso)
+        if (diff < 0) diff = 0
+        var minutes = Math.floor(diff / 60000)
+        if (minutes < 1) return t('rel.justNow')
+        if (minutes < 60) return fill(t('rel.minutes'), { n: minutes })
+        var hours = Math.floor(minutes / 60)
+        if (hours < 24) return fill(t('rel.hours'), { n: hours })
+        return fmtTime(iso, t)
+      }
+
+      /** 趋势折线的纯数据：值序列 + min/max + 是否全程不变（不变就不画平线）。 */
+      function trendSummary(points, pick) {
+        var list = Array.isArray(points) ? points : []
+        var values = list.map(function (point) { return num(point && point[pick]) })
+        var min = values.length > 0 ? Math.min.apply(null, values) : 0
+        var max = values.length > 0 ? Math.max.apply(null, values) : 0
+        return { values: values, min: min, max: max, flat: values.length > 0 && min === max }
+      }
+
+      /**
+       * 动作结果摘要文本：sync 看 mirrored/skipped/failed，index 看 processed/chunks；
+       * payload 里没有的项不显示。失败时返回 error 原文。
+       */
+      function actionSummaryText(lastAction, result, t) {
+        if (!result || typeof result !== 'object') return ''
+        if (result.ok === false) return String(result.error || t('result.failed'))
+        var summary = result.summary && typeof result.summary === 'object' ? result.summary : {}
+        var action = lastAction && lastAction.action ? String(lastAction.action) : ''
+        var has = function (key) { return Object.prototype.hasOwnProperty.call(summary, key) }
+        var parts = []
+        if (action === 'sync' || has('mirrored') || has('synced')) {
+          if (has('mirrored') || has('synced')) {
+            parts.push(fill(t('result.mirror'), { n: fmtNum(has('mirrored') ? summary.mirrored : summary.synced) }))
+          }
+          if (has('skipped') || has('unchanged')) {
+            parts.push(fill(t('result.skip'), { n: fmtNum(has('skipped') ? summary.skipped : summary.unchanged) }))
+          }
+        } else {
+          if (has('processed')) parts.push(fill(t('result.processed'), { n: fmtNum(summary.processed) }))
+          if (has('chunks')) parts.push(fill(t('result.chunks'), { n: fmtNum(summary.chunks) }))
+        }
+        if (has('failed')) parts.push(fill(t('result.fail'), { n: fmtNum(summary.failed) }))
+        return parts.join(' / ')
       }
 
       function insertStyles(css) {
@@ -401,15 +522,19 @@
       function Spark(props) {
         var trend = Array.isArray(props.trend) ? props.trend : []
         if (trend.length < 2) return h('div', { className: 'oke-muted' }, props.t('trend.empty'))
-        var values = trend.map(function (point) { return num(point && point[props.pick]) })
-        var max = Math.max.apply(null, values.concat([1]))
-        var width = values.length
-        var points = values.map(function (value, index) {
-          var x = (index * (width - 1)) / (values.length - 1)
+        var summary = trendSummary(trend, props.pick)
+        // 全程不变就不画平线——平线只会让人以为坏了。
+        if (summary.flat) {
+          return h('div', { className: 'oke-muted' }, fill(props.t('trend.flat'), { n: trend.length }))
+        }
+        var max = Math.max.apply(null, summary.values.concat([1]))
+        var width = summary.values.length
+        var points = summary.values.map(function (value, index) {
+          var x = (index * (width - 1)) / (width - 1)
           var y = 56 - (value / max) * 46
           return x.toFixed(2) + ',' + y.toFixed(2)
         }).join(' ')
-        return h('svg', {
+        var svg = h('svg', {
           className: 'oke-spark',
           viewBox: '0 0 ' + width + ' 60',
           preserveAspectRatio: 'none',
@@ -422,6 +547,14 @@
             points: points,
             vectorEffect: 'non-scaling-stroke'
           })
+        )
+        // 折线两端标最低/最高，读者不用猜纵轴代表什么。
+        return h('div', { className: 'oke-spark-wrap' },
+          svg,
+          h('div', { className: 'oke-spark-meta' },
+            h('span', null, fill(props.t('trend.min'), { v: fmtNum(summary.min) })),
+            h('span', null, fill(props.t('trend.max'), { v: fmtNum(summary.max) }))
+          )
         )
       }
 
@@ -519,7 +652,7 @@
           children.push(h('div', { className: 'oke-muted', key: 'loading' }, t('loading')))
         }
 
-        if (snap) children.push(h(PanelBody, { key: 'body', snap: snap, t: t }))
+        if (snap) children.push(h(PanelBody, { key: 'body', snap: snap, t: t, onRetry: runAction }))
 
         children.push(h('div', { className: 'oke-actions', key: 'actions' },
           h(Btn, {
@@ -562,8 +695,6 @@
         var pendingPages = num(ocr.pendingPages)
         var total = done + pendingPages
         var percent = total > 0 ? Math.round((done / total) * 100) : 0
-        var chunkSum = trend.reduce(function (sum, point) { return sum + num(point && point.chunks) }, 0)
-        var pick = chunkSum > 0 ? 'chunks' : 'docs'
 
         var kpis = h('div', { className: 'oke-kpis' },
           h(Kpi, {
@@ -576,9 +707,24 @@
           h(Kpi, { label: t('kpi.size'), value: fmtMb(index.mb) })
         )
 
+        // busy 是控制器里的阶段名（index/sync），翻成人话再显示。
+        var busyText = snap.busy === 'index' ? t('busy.index') : (snap.busy === 'sync' ? t('busy.sync') : String(snap.busy))
         var busy = snap.busy
-          ? h('div', { className: 'oke-muted' }, t('busy', { msg: String(snap.busy) }))
+          ? h('div', { className: 'oke-muted' }, t('busy', { msg: busyText }))
           : null
+
+        // 到底在不在跑 OCR：running 来自 host 对"最近 15 分钟 ocrPages 是否增长"的判定。
+        var ocrNote = null
+        if (ocr.running === true) {
+          var lastAdvance = fmtRelative(ocr.lastAdvanceAt, t)
+          ocrNote = h('div', { className: 'oke-ocr-live' },
+            ocr.advancePerHour === null || ocr.advancePerHour === undefined
+              ? fill(t('ocr.liveUnknown'), { time: lastAdvance })
+              : fill(t('ocr.live'), { time: lastAdvance, rate: fmtNum(ocr.advancePerHour) })
+          )
+        } else if (pendingPages > 0) {
+          ocrNote = h('div', { className: 'oke-warn', role: 'status' }, t('ocr.notRunning'))
+        }
 
         var ocrSection = h('section', { className: 'oke-section' },
           h('h3', { className: 'oke-section-title' },
@@ -595,7 +741,8 @@
           h('div', { className: 'oke-rows' },
             h(InfoRow, { label: t('ocr.rate'), value: fmtRate(ocr.secPerPage, t) }),
             h(InfoRow, { label: t('ocr.eta'), value: fmtEta(ocr.etaHours, t) })
-          )
+          ),
+          ocrNote
         )
 
         var trendSection = h('section', { className: 'oke-section' },
@@ -603,8 +750,37 @@
             h('span', null, t('trend.title')),
             h('b', null, t('trend.legend', { n: trend.length }))
           ),
-          h(Spark, { trend: trend, pick: pick, t: t, label: t('trend.title') })
+          h(Spark, { trend: trend, pick: 'ocrPages', t: t, label: t('trend.title') })
         )
+
+        // 上一次动作 + 结果（act 立即返回后，后台任务的成功/失败都在这里落下）。
+        var lastAction = snap.lastAction && typeof snap.lastAction === 'object' ? snap.lastAction : null
+        var lastResult = snap.lastActionResult && typeof snap.lastActionResult === 'object' ? snap.lastActionResult : null
+        var actionSection = null
+        if (lastAction || lastResult) {
+          var action = lastAction && lastAction.action ? String(lastAction.action) : ''
+          var when = lastAction && lastAction.startedAt ? fmtRelative(lastAction.startedAt, t) : ''
+          var actionLabel = action ? t('act.' + action) : t('lastAction.title')
+          var failed = lastResult !== null && lastResult.ok === false
+          var summaryText = lastResult ? actionSummaryText(lastAction, lastResult, t) : ''
+          actionSection = h('section', { className: 'oke-section' },
+            h('h3', { className: 'oke-section-title' },
+              h('span', null, t('lastAction.title') + (when ? ' · ' + when : '')),
+              h('b', { className: failed ? 'oke-result-failed' : 'oke-result-ok' },
+                actionLabel + ' ' + (failed ? t('result.failed') : t('result.ok')))
+            ),
+            summaryText
+              ? h('div', { className: failed ? 'oke-result-error' : 'oke-result-text' }, summaryText)
+              : null,
+            failed && action
+              ? h('div', { className: 'oke-actions' },
+                h(Btn, {
+                  label: t('result.retry'),
+                  onClick: function () { if (typeof props.onRetry === 'function') props.onRetry(action) }
+                }))
+              : null
+          )
+        }
 
         var recentSection = h('section', { className: 'oke-section' },
           h('h3', { className: 'oke-section-title' }, h('span', null, t('recent.event'))),
@@ -621,8 +797,37 @@
           index.updatedAt ? h('div', { className: 'oke-hint' }, t('index.updated', { time: fmtTime(index.updatedAt, t) })) : null
         )
 
+        // 面板最底部的 Zotero 服务诊断：镜像同步为 0 篇时，先看这一行。
+        var zoteroDiag = snap.zoteroDiag && typeof snap.zoteroDiag === 'object' ? snap.zoteroDiag : null
+        var diagSection = null
+        if (zoteroDiag) {
+          var probe = zoteroDiag.probe && typeof zoteroDiag.probe === 'object' ? zoteroDiag.probe : {}
+          var diagError = probe.error ? String(probe.error) : ''
+          var diagOk = zoteroDiag.service === 'ok' && !diagError
+          var diagLine = diagOk
+            ? fill(t('zoteroDiag.ok'), {
+              total: fmtNum(probe.total),
+              items: fmtNum(probe.items),
+              ms: probe.ms === null || probe.ms === undefined ? '—' : fmtNum(probe.ms)
+            })
+            : fill(t('zoteroDiag.missing'), { error: diagError || '—' })
+          var shapeHint = diagOk && num(probe.total) > 0 && num(probe.items) === 0
+            ? h('div', { className: 'oke-muted' }, t('zoteroDiag.shape'))
+            : null
+          var sample = probe.sample ? String(probe.sample) : ''
+          diagSection = h('div', { className: 'oke-diag' },
+            h('div', { className: 'oke-hint' }, diagLine),
+            shapeHint,
+            sample
+              ? h('details', { className: 'oke-details' },
+                h('summary', null, t('zoteroDiag.sample')),
+                h('pre', { className: 'oke-pre' }, sample))
+              : null
+          )
+        }
+
         return h('div', { className: 'oke-stack' },
-          kpis, busy, ocrSection, trendSection, recentSection)
+          kpis, busy, ocrSection, trendSection, actionSection, recentSection, diagSection)
       }
 
       function InfoRow(props) {
@@ -1046,7 +1251,19 @@
         return dispose
       }
 
-      return { inject: ['slots', 'locale'], apply: apply }
+      return {
+        inject: ['slots', 'locale'],
+        apply: apply,
+        // 纯函数调试出口：node:test 用假 loader 载入本文件后可以直接断言格式化/摘要逻辑。
+        __test: {
+          fill: fill,
+          fmtEta: fmtEta,
+          fmtRate: fmtRate,
+          fmtRelative: fmtRelative,
+          trendSummary: trendSummary,
+          actionSummaryText: actionSummaryText
+        }
+      }
     }
   })
 })()
