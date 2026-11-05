@@ -465,7 +465,10 @@ export async function buildIndex(input) {
       continue
     }
     // size+mtime 都没动、指纹也算得出来 → 直接跳过，不再哈希 PDF。
-    if (!force && before && expected && before.fingerprint === expected
+    // 例外：上一遍留下 needsOcr（有页缺文本层）的文献不能被跳过，否则补 OCR 永远补不上；
+    // `--no-ocr` 那一遍仍然照常跳过，不白跑。
+    const pendingOcr = settings.ocrEnabled !== false && Number(before?.needsOcr) > 0
+    if (!force && !pendingOcr && before && expected && before.fingerprint === expected
       && before.pdfSize === info.size && before.pdfMtimeMs === info.mtimeMs) {
       summary.skipped += 1
       if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'skip', index: index + 1, total: docs.length })

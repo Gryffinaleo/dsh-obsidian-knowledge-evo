@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -12,7 +12,7 @@ import {
   upsertDocs,
   writeDocs,
 } from '../dist/library/index-store.js'
-import { discoverStorageDocs, interpretersUnder, pythonCandidates, sha1File } from '../dist/library/pipeline.js'
+import { buildIndex, CHUNKER_VERSION, discoverStorageDocs, interpretersUnder, pythonCandidates, sha1File } from '../dist/library/pipeline.js'
 import { Config, LIBRARY_DEFAULTS, resolveLibrarySettings, vectorBaseDir } from '../dist/library/settings.js'
 
 function tempDir(tag) {
@@ -189,4 +189,40 @@ test('Config 描述符可序列化成 JSON Schema，并通过 Standard Schema �
   assert.equal(ok.value.ocrDpi, 200)
   const bad = Config['~standard'].validate('not-an-object')
   assert.ok(Array.isArray(bad.issues) && bad.issues.length === 1)
+})
+
+test('补 OCR 那一遍不会把 needsOcr>0 的文献当成已索引跳过', async () => {
+  const dir = tempDir('ocrpending')
+  const pdf = join(dir, 'x.pdf')
+  try {
+    writeFileSync(pdf, 'pdf', 'utf8')
+    const info = statSync(pdf)
+    const baseDir = join(dir, 'index')
+    mkdirSync(baseDir, { recursive: true })
+    writeDocs(baseDir, [{
+      docId: 'A',
+      pdfPath: pdf,
+      pdfSha1: 'sha-a',
+      pdfSize: info.size,
+      pdfMtimeMs: info.mtimeMs,
+      chunker: CHUNKER_VERSION,
+      fingerprint: indexFingerprint({ pdfSha1: 'sha-a', chunker: CHUNKER_VERSION, model: 'bge-m3:latest' }),
+      needsOcr: 12,
+    }])
+    const docs = [{ docId: 'A', pdfPath: pdf, title: 't' }]
+    const settings = { embedModel: 'bge-m3:latest', ocrEnabled: false, pythonExe: join(dir, 'no-python') }
+
+    // OCR 关掉的那一遍：指纹一致就跳过，不白跑。
+    const off = await buildIndex({ docs, settings, runtime: {}, baseDir, pythonExe: settings.pythonExe })
+    assert.equal(off.skipped, 1)
+    assert.equal(off.processed, 0)
+
+    // OCR 打开：必须重新处理一次。这里故意给一个不存在的解释器，处理失败即
+    // 证明它没有被跳过——跳过的话 failed 会是 0。
+    const on = await buildIndex({ docs, settings: { ...settings, ocrEnabled: true }, runtime: {}, baseDir, pythonExe: settings.pythonExe })
+    assert.equal(on.skipped, 0)
+    assert.equal(on.failed, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
