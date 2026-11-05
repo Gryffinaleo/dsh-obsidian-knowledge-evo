@@ -8,7 +8,7 @@
  *
  * @module dsh-obsidian-knowledge-evo/library/settings
  */
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { detectObsidianVault, detectZoteroDataDir, VECTOR_DIR } from './detect.js'
 
@@ -28,6 +28,62 @@ export const LIBRARY_DEFAULTS = Object.freeze({
   debounceMs: 5000,
   autoSyncOnStart: true,
 })
+
+/** 界面保存的覆盖文件：只存用户改过的键，放在运行期目录里（不进配置卡）。 */
+export const SETTINGS_UI_FILE = 'settings-ui.json'
+const LIBRARY_KEYS = new Set(Object.keys(LIBRARY_DEFAULTS))
+
+/** 覆盖文件路径：`<libraryDir>/settings-ui.json`。 */
+export function settingsOverridePath(libraryDir) {
+  return join(String(libraryDir ?? ''), SETTINGS_UI_FILE)
+}
+
+/** 库的运行期目录：`<vault>/.dsh/runtime/library`（与 utils.pathsFor 的 LIBRARY 一致）。 */
+export function libraryDirForVault(vaultPath) {
+  return vaultPath ? join(String(vaultPath), '.dsh', 'runtime', 'library') : ''
+}
+
+/**
+ * 读界面覆盖：文件缺失、JSON 损坏、不是对象、值不是已知设置项，一律忽略，绝不抛。
+ * 返回的只是"被改过的键"，解析设置时再逐项做范围收敛/类型校验。
+ */
+export function readSettingsOverride(libraryDir) {
+  const file = settingsOverridePath(libraryDir)
+  if (!existsSync(file)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!LIBRARY_KEYS.has(key)) continue
+      if (value === undefined || value === null) continue
+      out[key] = value
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * 合并写入界面覆盖（只存被改过的键，其余键保留）。
+ * 临时文件 + rename 原子落盘，避免界面保存到一半被读到半个 JSON。
+ */
+export function writeSettingsOverride(libraryDir, patch) {
+  const next = { ...readSettingsOverride(libraryDir) }
+  const source = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}
+  for (const [key, value] of Object.entries(source)) {
+    if (!LIBRARY_KEYS.has(key)) continue
+    if (value === undefined || value === null) continue
+    next[key] = value
+  }
+  mkdirSync(libraryDir, { recursive: true })
+  const file = settingsOverridePath(libraryDir)
+  const tmp = file + '.tmp'
+  writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
+  renameSync(tmp, file)
+  return next
+}
 
 /** 内部描述符 → 标准 JSON Schema。Host 的配置投影读的就是 `toJSON()` 的结果。 */
 function jsonSchemaOf(field) {
@@ -83,14 +139,32 @@ function text(value) {
   return typeof value === 'string' ? value.trim() : ''
 }
 
-function integer(value, fallback, min, max) {
-  const n = Number(value)
-  if (!Number.isInteger(n) || n < min || n > max) return fallback
-  return n
+/** 逐层取第一个非空字符串（显式配置 > 界面覆盖 > …）。 */
+function pickText(values) {
+  for (const value of values) {
+    const trimmed = text(value)
+    if (trimmed) return trimmed
+  }
+  return ''
 }
 
-function boolean(value, fallback) {
-  return typeof value === 'boolean' ? value : fallback
+/** 逐层取第一个通过范围/类型校验的整数；非法值退回下一层。 */
+function pickInteger(values, fallback, min, max) {
+  for (const value of values) {
+    if (value === undefined || value === null || value === '') continue
+    if (typeof value !== 'number' && typeof value !== 'string') continue
+    const n = Number(value)
+    if (Number.isInteger(n) && n >= min && n <= max) return n
+  }
+  return fallback
+}
+
+/** 逐层取第一个布尔值；非法值退回下一层。 */
+function pickBoolean(values, fallback) {
+  for (const value of values) {
+    if (typeof value === 'boolean') return value
+  }
+  return fallback
 }
 
 function configObject(value) {
@@ -101,31 +175,101 @@ function configObject(value) {
 
 /**
  * 把插件配置卡的值规范化成运行时设置。
+ *
+ * 优先级：显式 config > `settings-ui.json` 界面覆盖 > 环境变量（`DSH_KNOWLEDGE_VAULT`）>
+ * 自动发现 > 默认值。界面文件里的值同样走范围收敛/类型校验，非法值退回下一层，不抛。
  * 未填的地址交给自动发现；自动发现也失败时才留空，由 doctor 报出来。
+ *
+ * @param {object} raw 插件配置（platformConfig）
+ * @param {{vaultPath?:string, zoteroDataDir?:string}} [env] 调用方/测试已知的地址，传入后不再重复探测
  */
 export function resolveLibrarySettings(raw, env = {}) {
+  return resolveLocalSettings(raw, env, true)
+}
+
+/**
+ * 实际的分层解析。`withOverride` 为假时不读 settings-ui.json：
+ * Config 规范化只在配置卡回显配置值，不该把界面覆盖写回配置文件。
+ * @param {object} raw
+ * @param {object} env
+ * @param {boolean} withOverride
+ */
+function resolveLocalSettings(raw, env, withOverride) {
   const local = configObject(raw)
-  const zoteroDetected = env.zoteroDataDir === undefined ? detectZoteroDataDir() : { dataDir: env.zoteroDataDir }
-  const vaultDetected = env.vaultPath === undefined ? detectObsidianVault() : { vaultPath: env.vaultPath }
-  const zoteroDataDir = text(local.zoteroDataDir) || zoteroDetected.dataDir || ''
-  const vaultPath = text(local.vaultPath) || vaultDetected.vaultPath || ''
+  const injectedVault = env.vaultPath === undefined ? null : String(env.vaultPath ?? '').trim()
+  const injectedZotero = env.zoteroDataDir === undefined ? null : String(env.zoteroDataDir ?? '').trim()
+  const processVault = text(process.env.DSH_KNOWLEDGE_VAULT)
+
+  // 探测做惰性缓存：只有确实需要自动发现时才读 prefs.js / obsidian.json。
+  let detectedVault = null
+  const detectVaultOnce = () => (detectedVault ?? (detectedVault = detectObsidianVault()))
+  let detectedZotero = null
+  const detectZoteroOnce = () => (detectedZotero ?? (detectedZotero = detectZoteroDataDir()))
+
+  const localVault = text(local.vaultPath)
+  // 覆盖文件在 `<库根>/.dsh/runtime/library/`：先定库根再读；注入空串表示明确不探测。
+  const overrideBase = localVault || injectedVault || processVault
+    || (injectedVault === null && !processVault ? detectVaultOnce().vaultPath || '' : '')
+  const override = withOverride && overrideBase ? readSettingsOverride(libraryDirForVault(overrideBase)) : {}
+  const overrideVault = text(override.vaultPath)
+  const overrideZotero = text(override.zoteroDataDir)
+
+  let vaultPath = ''
+  let vaultPathSource = 'none'
+  if (localVault) {
+    vaultPath = localVault
+    vaultPathSource = 'config'
+  } else if (overrideVault) {
+    vaultPath = overrideVault
+    vaultPathSource = 'settings-ui'
+  } else if (injectedVault !== null) {
+    vaultPath = injectedVault
+    // 注入值来自调用方的自动发现结果，沿用旧的 'detected' 归因。
+    vaultPathSource = injectedVault ? 'detected' : 'none'
+  } else if (processVault) {
+    vaultPath = processVault
+    vaultPathSource = 'env'
+  } else {
+    const detected = detectVaultOnce()
+    vaultPath = detected.vaultPath || ''
+    vaultPathSource = detected.source || (vaultPath ? 'detected' : 'none')
+  }
+
+  let zoteroDataDir = ''
+  let zoteroDataDirSource = 'none'
+  const localZotero = text(local.zoteroDataDir)
+  if (localZotero) {
+    zoteroDataDir = localZotero
+    zoteroDataDirSource = 'config'
+  } else if (overrideZotero) {
+    zoteroDataDir = overrideZotero
+    zoteroDataDirSource = 'settings-ui'
+  } else if (injectedZotero !== null) {
+    zoteroDataDir = injectedZotero
+    zoteroDataDirSource = injectedZotero ? 'detected' : 'none'
+  } else {
+    const detected = detectZoteroOnce()
+    zoteroDataDir = detected.dataDir || ''
+    zoteroDataDirSource = detected.source || (zoteroDataDir ? 'detected' : 'none')
+  }
+
   return Object.freeze({
     zoteroDataDir,
     vaultPath,
-    zoteroDataDirSource: text(local.zoteroDataDir) ? 'config' : zoteroDetected.source || (zoteroDataDir ? 'detected' : 'none'),
-    vaultPathSource: text(local.vaultPath) ? 'config' : vaultDetected.source || (vaultPath ? 'detected' : 'none'),
-    ocrModel: text(local.ocrModel) || LIBRARY_DEFAULTS.ocrModel,
-    embedModel: text(local.embedModel) || LIBRARY_DEFAULTS.embedModel,
-    ollamaBaseUrl: (text(local.ollamaBaseUrl) || LIBRARY_DEFAULTS.ollamaBaseUrl).replace(/\/+$/, ''),
-    pythonExe: text(local.pythonExe),
-    layoutModelPath: text(local.layoutModelPath),
-    ocrDpi: integer(local.ocrDpi, LIBRARY_DEFAULTS.ocrDpi, 72, 400),
-    ocrEnabled: boolean(local.ocrEnabled, LIBRARY_DEFAULTS.ocrEnabled),
-    ocrTimeoutMs: integer(local.ocrTimeoutMs, LIBRARY_DEFAULTS.ocrTimeoutMs, 0, 86400000),
-    chunkChars: integer(local.chunkChars, LIBRARY_DEFAULTS.chunkChars, 300, 4000),
-    embedBatch: integer(local.embedBatch, LIBRARY_DEFAULTS.embedBatch, 1, 64),
-    debounceMs: integer(local.debounceMs, LIBRARY_DEFAULTS.debounceMs, 500, 600000),
-    autoSyncOnStart: boolean(local.autoSyncOnStart, LIBRARY_DEFAULTS.autoSyncOnStart),
+    zoteroDataDirSource,
+    vaultPathSource,
+    ocrModel: pickText([local.ocrModel, override.ocrModel]) || LIBRARY_DEFAULTS.ocrModel,
+    embedModel: pickText([local.embedModel, override.embedModel]) || LIBRARY_DEFAULTS.embedModel,
+    ollamaBaseUrl: (pickText([local.ollamaBaseUrl, override.ollamaBaseUrl]) || LIBRARY_DEFAULTS.ollamaBaseUrl).replace(/\/+$/, ''),
+    pythonExe: pickText([local.pythonExe, override.pythonExe]),
+    layoutModelPath: pickText([local.layoutModelPath, override.layoutModelPath]),
+    ocrDpi: pickInteger([local.ocrDpi, override.ocrDpi], LIBRARY_DEFAULTS.ocrDpi, 72, 400),
+    ocrEnabled: pickBoolean([local.ocrEnabled, override.ocrEnabled], LIBRARY_DEFAULTS.ocrEnabled),
+    ocrTimeoutMs: pickInteger([local.ocrTimeoutMs, override.ocrTimeoutMs], LIBRARY_DEFAULTS.ocrTimeoutMs, 0, 86400000),
+    chunkChars: pickInteger([local.chunkChars, override.chunkChars], LIBRARY_DEFAULTS.chunkChars, 300, 4000),
+    embedBatch: pickInteger([local.embedBatch, override.embedBatch], LIBRARY_DEFAULTS.embedBatch, 1, 64),
+    debounceMs: pickInteger([local.debounceMs, override.debounceMs], LIBRARY_DEFAULTS.debounceMs, 500, 600000),
+    autoSyncOnStart: pickBoolean([local.autoSyncOnStart, override.autoSyncOnStart], LIBRARY_DEFAULTS.autoSyncOnStart),
   })
 }
 
@@ -145,7 +289,7 @@ export function defaultLayoutModelPath(home = process.env.USERPROFILE ?? '') {
 /** 插件配置卡：用户在 DSH 设置里能改的字段。 */
 export const Config = settingsConfig(
   raw => {
-    const resolved = resolveLibrarySettings(configObject(raw))
+    const resolved = resolveLocalSettings(configObject(raw), {}, false)
     // 只返回可回写的规范值；自动发现的结果属于运行期事实，不进配置文件。
     return {
       zoteroDataDir: resolved.zoteroDataDir,

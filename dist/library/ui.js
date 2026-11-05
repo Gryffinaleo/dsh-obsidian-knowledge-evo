@@ -1,0 +1,488 @@
+/**
+ * 插件界面的 host 半边：快照 / 动作 / 设置 / 模型 四个 POST 路由。
+ *
+ * 契约见 `docs/ui-contract.md`——字段名与信封格式以那份文档为准，client 半边按同一份实现。
+ * 设计约束：
+ *  - 通过 `connection` 服务注册路由，统一 `{ ok:true, value }` / `{ ok:false, error }` 信封；
+ *  - 所有读取都容错：单个文件损坏/缺失只让对应字段退化成 0 / null / []，不让请求失败；
+ *  - 动作类路由只负责"踢一脚"就返回，不阻塞请求；进度由客户端轮询 state 获得；
+ *  - 趋势采样最多每 60 秒一行，超过 2000 行截断并用临时文件 + rename 原子重写。
+ *
+ * @module dsh-obsidian-knowledge-evo/library/ui
+ */
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { activeIndex, listIndexes, readDocs } from './index-store.js'
+import { listModels } from './pipeline.js'
+import { LIBRARY_DEFAULTS, readSettingsOverride, resolveLibrarySettings, writeSettingsOverride } from './settings.js'
+import { describeState } from './state.js'
+
+// 覆盖文件的读写住在 settings.ts（解析设置时同一处消费），这里按契约再导出一次。
+export { readSettingsOverride, writeSettingsOverride }
+
+/** 路由前缀：client 用相对路径 `api/obsidian-knowledge-evo/...` 调用。 */
+export const ROUTE_PREFIX = '/api/obsidian-knowledge-evo'
+export const ROUTE_STATE = ROUTE_PREFIX + '/state'
+export const ROUTE_ACT = ROUTE_PREFIX + '/act'
+export const ROUTE_SETTINGS = ROUTE_PREFIX + '/settings'
+export const ROUTE_MODELS = ROUTE_PREFIX + '/models'
+
+/** 趋势采样：最多每 60 秒一条，文件保留最近 2000 行，接口最多返回最近 180 个点。 */
+export const TREND_INTERVAL_MS = 60000
+export const TREND_KEEP = 2000
+export const TREND_RETURN = 180
+/** 模型列表缓存时长（Ollama 的 /api/tags 不必每次轮询都打一遍）。 */
+export const MODELS_TTL_MS = 60000
+
+const ACTIONS = Object.freeze(['sync', 'index', 'pause', 'resume'])
+const EMPTY_MODELS = Object.freeze({ vision: Object.freeze([]), embedding: Object.freeze([]) })
+const SETTINGS_KEYS = Object.freeze(Object.keys(LIBRARY_DEFAULTS))
+
+function noStore() {
+  return { headers: { 'cache-control': 'no-store' } }
+}
+
+/** 成功信封。 */
+function okEnvelope(value) {
+  return Response.json({ ok: true, value }, noStore())
+}
+
+/** 失败信封。 */
+function failEnvelope(code, message) {
+  return Response.json({ ok: false, error: { code, message } }, noStore())
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error ?? '未知错误')
+}
+
+function isPlainObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** 读一个值的兜底包装：读失败返回 fallback，绝不让请求整体失败。 */
+function attempt(fn, fallback) {
+  try {
+    return fn()
+  } catch {
+    return fallback
+  }
+}
+
+function toCount(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+}
+
+function warn(message) {
+  try {
+    if (typeof console?.warn === 'function') console.warn('[library-ui] ' + message)
+  } catch {
+    // 日志通道异常不能影响路由
+  }
+}
+
+/**
+ * 读取 POST 请求体；空体、非 JSON、数组/标量一律当 `{}`。
+ * 契约要求请求体读取容错，缺参数由各路由自己给错误信封。
+ */
+export async function readRequestBody(req) {
+  try {
+    if (req && typeof req.json === 'function') {
+      const body = await req.json()
+      return isPlainObject(body) ? body : {}
+    }
+  } catch {
+    // 落到下面的 req.body 兜底
+  }
+  try {
+    const raw = req?.body
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim()
+      if (!trimmed) return {}
+      const parsed = JSON.parse(trimmed)
+      return isPlainObject(parsed) ? parsed : {}
+    }
+    if (isPlainObject(raw)) return raw
+  } catch {
+    // 同样按空对象处理
+  }
+  return {}
+}
+
+/** 设置视图：严格按契约字段输出（去掉 *Source 等内部字段），缺项回落到默认值。 */
+export function settingsView(settings) {
+  const source = isPlainObject(settings) ? settings : {}
+  const out = {}
+  for (const key of SETTINGS_KEYS) {
+    const value = source[key]
+    if (value === undefined || value === null || value === '') {
+      out[key] = LIBRARY_DEFAULTS[key]
+    } else {
+      out[key] = value
+    }
+  }
+  return out
+}
+
+/** 趋势文件路径：`<libraryDir>/metrics.jsonl`。 */
+export function metricsPath(libraryDir) {
+  return join(String(libraryDir ?? ''), 'metrics.jsonl')
+}
+
+/**
+ * 读趋势采样：坏行跳过，只保留契约里的五个字段。
+ * 文件不存在或读失败返回 []（趋势只是展示，不能拖垮 state）。
+ */
+export function readMetrics(libraryDir) {
+  const file = metricsPath(libraryDir)
+  if (!existsSync(file)) return []
+  let content
+  try {
+    content = readFileSync(file, 'utf8')
+  } catch {
+    return []
+  }
+  const rows = []
+  for (const line of content.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      const row = JSON.parse(trimmed)
+      if (!isPlainObject(row)) continue
+      const t = Number(row.t)
+      if (!Number.isFinite(t)) continue
+      rows.push({
+        t,
+        docs: toCount(row.docs),
+        chunks: toCount(row.chunks),
+        ocrPages: toCount(row.ocrPages),
+        pendingPages: toCount(row.pendingPages),
+      })
+    } catch {
+      // 单行损坏只丢这一行
+    }
+  }
+  return rows
+}
+
+function writeMetricsAtomic(libraryDir, rows) {
+  const file = metricsPath(libraryDir)
+  const tmp = file + '.tmp'
+  mkdirSync(libraryDir, { recursive: true })
+  const body = rows.map(row => JSON.stringify(row)).join('\n')
+  writeFileSync(tmp, body ? body + '\n' : '', 'utf8')
+  renameSync(tmp, file)
+}
+
+/**
+ * 记一次趋势采样：距上一条不足 60 秒直接跳过；超过 2000 行时只保留最近 2000 行。
+ * 读写失败一律吞掉并返回原有采样，保证 state 请求不受影响。
+ * @returns {Array<object>} 最终的采样行（可能已追加/截断），供 Snapshot.trend 使用
+ */
+export function sampleMetrics(libraryDir, sample) {
+  const rows = readMetrics(libraryDir)
+  const last = rows[rows.length - 1]
+  const t = Number(sample?.t)
+  if (last && Number.isFinite(t) && t - last.t < TREND_INTERVAL_MS) return rows
+  const next = rows.concat({
+    t: Number.isFinite(t) ? t : Date.now(),
+    docs: toCount(sample?.docs),
+    chunks: toCount(sample?.chunks),
+    ocrPages: toCount(sample?.ocrPages),
+    pendingPages: toCount(sample?.pendingPages),
+  })
+  const trimmed = next.length > TREND_KEEP ? next.slice(-TREND_KEEP) : next
+  try {
+    writeMetricsAtomic(libraryDir, trimmed)
+  } catch {
+    return rows
+  }
+  return trimmed
+}
+
+/** 已完成的 OCR 页数：`<libraryDir>/ocr-cache` 下的 `*.md` 数量（页级缓存命中）。 */
+export function countOcrCachePages(libraryDir) {
+  const dir = join(String(libraryDir ?? ''), 'ocr-cache')
+  if (!existsSync(dir)) return 0
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.md'))
+      .length
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * 用最近两个趋势采样点估算 OCR 速度：样本不足或没有新增页时返回 null。
+ * secPerPage 取一位小数；etaHours = pendingPages * secPerPage / 3600，同样一位小数。
+ */
+export function estimateOcrSpeed(rows, pendingPages) {
+  if (!Array.isArray(rows) || rows.length < 2) return { secPerPage: null, etaHours: null }
+  const previous = rows[rows.length - 2]
+  const last = rows[rows.length - 1]
+  const seconds = (Number(last.t) - Number(previous.t)) / 1000
+  const donePages = Number(last.ocrPages) - Number(previous.ocrPages)
+  if (!(seconds > 0) || !(donePages > 0)) return { secPerPage: null, etaHours: null }
+  const secPerPage = Math.round((seconds / donePages) * 10) / 10
+  const etaHours = Math.round(((Number(pendingPages) || 0) * secPerPage / 3600) * 10) / 10
+  return { secPerPage, etaHours }
+}
+
+let modelsCache = { at: 0, value: EMPTY_MODELS }
+let modelsInflight = null
+
+/** 模型列表：缓存 60 秒；Ollama 不可用时返回空数组（契约要求不报错）。 */
+export async function cachedModels(settings) {
+  const now = Date.now()
+  if (modelsCache.at > 0 && now - modelsCache.at < MODELS_TTL_MS) return modelsCache.value
+  if (modelsInflight) return modelsInflight
+  modelsInflight = (async () => {
+    let value = EMPTY_MODELS
+    try {
+      const models = await listModels(settings)
+      value = {
+        vision: (models?.vision ?? []).map(item => item?.name).filter(name => typeof name === 'string' && name),
+        embedding: (models?.embedding ?? []).map(item => item?.name).filter(name => typeof name === 'string' && name),
+      }
+    } catch {
+      value = EMPTY_MODELS
+    }
+    modelsCache = { at: Date.now(), value }
+    return value
+  })()
+  try {
+    return await modelsInflight
+  } finally {
+    modelsInflight = null
+  }
+}
+
+/** 当前活动索引 + docs.jsonl 汇总出的 index 视图（契约里的 index 字段）。 */
+function indexView(controller) {
+  const baseDir = controller?.baseDir
+  const settings = attempt(() => controller?.settings, {})
+  const model = isPlainObject(settings) ? settings.embedModel : ''
+  const indexes = attempt(() => listIndexes(baseDir), [])
+  const active = attempt(() => activeIndex(baseDir, model), null)
+  const docs = attempt(() => readDocs(baseDir), [])
+  const entry = active ? indexes.find(item => item.dir === active.dir) ?? null : null
+  const meta = active?.meta ?? null
+  return {
+    index: {
+      name: active ? basename(active.dir) : null,
+      count: toCount(meta?.count),
+      docs: docs.filter(doc => doc && doc.fingerprint).length,
+      pages: docs.reduce((sum, doc) => sum + toCount(doc?.pages), 0),
+      mb: entry ? Math.round(toCount(entry.bytes) / 1048576) : 0,
+      dim: toCount(meta?.dim),
+      model: meta?.model ?? null,
+      updatedAt: meta?.updatedAt ?? meta?.createdAt ?? null,
+    },
+    docs,
+  }
+}
+
+/**
+ * 按契约组装 Snapshot。导出出来便于单测：临时目录伪造 docs.jsonl / ocr-cache / metrics.jsonl，
+ * 断言各字段与数值，不依赖真实用户目录。
+ */
+export async function buildSnapshot(controller) {
+  const settings = attempt(() => controller?.settings, {})
+  const safeSettings = isPlainObject(settings) ? settings : {}
+  const current = attempt(() => (typeof controller?.state === 'function' ? controller.state() : controller?.state), {})
+  const state = isPlainObject(current) ? current : {}
+  const libraryDir = controller?.libraryDir
+  const rawBusy = controller?.busy ?? null
+  const busy = typeof rawBusy === 'string' ? rawBusy : null
+  const busyText = busy ?? ''
+
+  const { index, docs } = indexView(controller)
+  const pendingPages = docs.reduce((sum, doc) => sum + toCount(doc?.needsOcr), 0)
+  const pendingDocs = docs.filter(doc => toCount(doc?.needsOcr) > 0).length
+  const donePages = countOcrCachePages(libraryDir)
+  const metrics = readMetrics(libraryDir)
+  const ocrSpeed = estimateOcrSpeed(metrics, pendingPages)
+  // OCR 与建索引共用同一个 busy 通道；写库同步时不算在 OCR 头上。
+  const running = busyText.includes('index') || busyText.includes('索引')
+
+  const at = new Date().toISOString()
+  const trend = sampleMetrics(libraryDir, {
+    t: Date.now(),
+    docs: index.docs,
+    chunks: index.count,
+    ocrPages: donePages,
+    pendingPages,
+  })
+  const models = await cachedModels(safeSettings)
+
+  return {
+    at,
+    vault: controller?.vaultPath ?? '',
+    zotero: safeSettings.zoteroDataDir ?? '',
+    baseDir: controller?.baseDir ?? '',
+    state: {
+      paused: state.paused === true,
+      pausedAt: state.pausedAt ?? null,
+      pendingEvents: toCount(state.pendingEvents),
+      lastEventAt: state.lastEventAt ?? null,
+      lastSyncAt: state.lastRunAt ?? null,
+    },
+    busy,
+    index,
+    ocr: {
+      pendingPages,
+      donePages,
+      pendingDocs,
+      secPerPage: ocrSpeed.secPerPage,
+      etaHours: ocrSpeed.etaHours,
+      running,
+    },
+    trend: trend.slice(-TREND_RETURN),
+    settings: settingsView(safeSettings),
+    models,
+  }
+}
+
+/** 后台跑同步/建索引：立刻返回，结果只记日志（进度由客户端轮询 state）。 */
+function startTask(controller, kind) {
+  const runner = kind === 'sync' ? controller?.runSync : controller?.runIndex
+  if (typeof runner !== 'function') return false
+  try {
+    const task = Promise.resolve(runner.call(controller, {}))
+    task.then(result => {
+      if (result && result.ok === false && result.error) warn(kind + ' 失败：' + result.error)
+    }, error => warn(kind + ' 失败：' + errorText(error)))
+    return true
+  } catch (error) {
+    warn(kind + ' 启动失败：' + errorText(error))
+    return false
+  }
+}
+
+async function handleAct(controller, req) {
+  const body = await readRequestBody(req)
+  const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : ''
+  if (!ACTIONS.includes(action)) return failEnvelope('bad-request', 'action 必须是 sync|index|pause|resume')
+  const busy = typeof controller?.busy === 'string' ? controller.busy : null
+  if (action === 'sync' || action === 'index') {
+    if (busy) return okEnvelope({ message: '当前有任务在跑：' + busy })
+    if (!startTask(controller, action)) return failEnvelope('internal', '控制器缺少 ' + action + ' 能力')
+    return okEnvelope({ message: action === 'sync' ? '已开始同步' : '已开始建索引' })
+  }
+  if (action === 'pause') {
+    const next = attempt(() => controller.pause(), null)
+    if (!next) return failEnvelope('internal', '暂停失败：控制器未提供 pause()')
+    return okEnvelope({ message: describeState(next) })
+  }
+  if (action === 'resume') {
+    const before = attempt(() => controller.state(), {})
+    const pending = toCount(isPlainObject(before) ? before.pendingEvents : 0)
+    const next = attempt(() => controller.resume(), null)
+    if (!next) return failEnvelope('internal', '恢复失败：控制器未提供 resume()')
+    if (pending === 0) return okEnvelope({ message: '已恢复' })
+    if (busy) return okEnvelope({ message: '已恢复；当前有任务在跑，积压 ' + pending + ' 次变更待处理' })
+    if (startTask(controller, 'sync')) return okEnvelope({ message: '已恢复，正在补跑同步（积压 ' + pending + ' 次变更）' })
+    return okEnvelope({ message: '已恢复，积压 ' + pending + ' 次变更待处理' })
+  }
+  return failEnvelope('bad-request', 'action 必须是 sync|index|pause|resume')
+}
+
+/** 读完控制器当前设置（真实 controller 的 settings 是动态读盘，保存后立即是新值）。 */
+function currentSettingsOf(controller) {
+  const value = attempt(() => controller?.settings, null)
+  if (isPlainObject(value)) return value
+  return attempt(() => resolveLibrarySettings(controller?.platformConfig ?? {}, { vaultPath: controller?.vaultPath }), {})
+}
+
+async function handleSettings(controller, req) {
+  const body = await readRequestBody(req)
+  if (!isPlainObject(body.patch)) return failEnvelope('bad-request', 'patch 必须是对象')
+  try {
+    writeSettingsOverride(controller?.libraryDir, body.patch)
+  } catch (error) {
+    return failEnvelope('io', '设置保存失败：' + errorText(error))
+  }
+  return okEnvelope(settingsView(currentSettingsOf(controller)))
+}
+
+/** 包一层 try/catch：任何路由异常都回 {ok:false} 信封，不让 host 500。 */
+function safeHandler(handler) {
+  return async req => {
+    try {
+      return await handler(req)
+    } catch (error) {
+      return failEnvelope('internal', errorText(error))
+    }
+  }
+}
+
+function safeGet(ctx, name) {
+  try {
+    return ctx.get(name) ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 注册界面路由，返回统一清理函数。
+ * `connection` 服务不存在时静默跳过（不影响文献子系统的其他功能）。
+ */
+export function registerUiRoutes(controller, ctx) {
+  const disposers = []
+  if (!ctx || typeof ctx.inject !== 'function') return () => {}
+  const logError = (message, error) => {
+    try {
+      const logger = ctx.logger ?? console
+      if (logger && typeof logger.error === 'function') logger.error('[library-ui] ' + message + '：' + errorText(error))
+    } catch {
+      // 日志失败不影响路由
+    }
+  }
+
+  const stateHandler = safeHandler(async () => okEnvelope(await buildSnapshot(controller)))
+  const actHandler = safeHandler(req => handleAct(controller, req))
+  const settingsHandler = safeHandler(req => handleSettings(controller, req))
+  const modelsHandler = safeHandler(async () => okEnvelope(await cachedModels(currentSettingsOf(controller))))
+
+  const mount = (injected, connection, path, handler, label) => {
+    if (!connection || typeof connection.fetch?.register !== 'function') return
+    try {
+      const dispose = injected.effect(() => connection.fetch.register({
+        path,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: handler,
+      }), label)
+      if (typeof dispose === 'function') disposers.push(dispose)
+    } catch (error) {
+      logError('路由注册失败 ' + path, error)
+    }
+  }
+
+  try {
+    const disposeInject = ctx.inject(['connection'], c => {
+      const connection = safeGet(c, 'connection')
+      if (!connection || typeof connection.fetch?.register !== 'function') return
+      mount(c, connection, ROUTE_STATE, stateHandler, 'obsidian-knowledge-evo: state route')
+      mount(c, connection, ROUTE_ACT, actHandler, 'obsidian-knowledge-evo: act route')
+      mount(c, connection, ROUTE_SETTINGS, settingsHandler, 'obsidian-knowledge-evo: settings route')
+      mount(c, connection, ROUTE_MODELS, modelsHandler, 'obsidian-knowledge-evo: models route')
+    })
+    if (typeof disposeInject === 'function') disposers.push(disposeInject)
+  } catch (error) {
+    logError('connection 注入失败', error)
+  }
+
+  return () => {
+    for (const dispose of disposers.splice(0)) {
+      try {
+        dispose()
+      } catch {
+        // 单条清理失败不影响其他清理
+      }
+    }
+  }
+}

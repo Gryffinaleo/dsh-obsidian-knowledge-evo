@@ -1,0 +1,418 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  LIBRARY_DEFAULTS,
+  readSettingsOverride,
+  resolveLibrarySettings,
+  writeSettingsOverride,
+} from '../dist/library/settings.js'
+import {
+  ROUTE_ACT,
+  ROUTE_MODELS,
+  ROUTE_SETTINGS,
+  ROUTE_STATE,
+  buildSnapshot,
+  readMetrics,
+  registerUiRoutes,
+  sampleMetrics,
+} from '../dist/library/ui.js'
+
+function tempDir(tag) {
+  return mkdtempSync(join(tmpdir(), 'oke-ui-' + tag + '-'))
+}
+
+/** 临时库：docs.jsonl + 一个活动索引 + ocr-cache + 两个趋势采样点。 */
+function seedLibrary() {
+  const vault = tempDir('vault')
+  const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+  const baseDir = join(vault, '04Embedded-vector')
+  const indexDir = join(baseDir, 'bge-m3-latest-1024')
+  mkdirSync(libraryDir, { recursive: true })
+  mkdirSync(indexDir, { recursive: true })
+  writeFileSync(join(baseDir, 'docs.jsonl'), [
+    JSON.stringify({ docId: 'AAAA', fingerprint: 'f1', pages: 100, needsOcr: 10 }),
+    JSON.stringify({ docId: 'BBBB', fingerprint: 'f2', pages: 50, needsOcr: 5 }),
+  ].join('\n') + '\n', 'utf8')
+  writeFileSync(join(indexDir, 'meta.json'), JSON.stringify({
+    model: 'bge-m3:latest', dim: 1024, count: 42, updatedAt: '2025-11-05T01:54:00.000Z',
+  }), 'utf8')
+  writeFileSync(join(indexDir, 'vectors.f32'), Buffer.alloc(3 * 1048576))
+  mkdirSync(join(libraryDir, 'ocr-cache'), { recursive: true })
+  for (const name of ['a.md', 'b.md', 'c.md']) writeFileSync(join(libraryDir, 'ocr-cache', name), 'page', 'utf8')
+  const now = Date.now()
+  writeFileSync(join(libraryDir, 'metrics.jsonl'), [
+    JSON.stringify({ t: now - 660000, docs: 1, chunks: 10, ocrPages: 10, pendingPages: 20 }),
+    JSON.stringify({ t: now - 600000, docs: 2, chunks: 30, ocrPages: 12, pendingPages: 15 }),
+  ].join('\n') + '\n', 'utf8')
+  return { vault, libraryDir, baseDir, now }
+}
+
+function controllerFor(fixture) {
+  const { vault, libraryDir, baseDir } = fixture
+  const state = {
+    paused: false,
+    pausedAt: null,
+    pendingEvents: 0,
+    lastEventAt: '2025-11-05T02:11:00.000Z',
+    lastRunAt: '2025-11-05T02:10:00.000Z',
+  }
+  return {
+    vaultPath: vault,
+    libraryDir,
+    baseDir,
+    busy: null,
+    state: () => ({ ...state }),
+    // 真实 controller 的 settings 是动态读盘；假控制器用 getter 模拟，验证"保存后立即生效"。
+    get settings() {
+      return resolveLibrarySettings(
+        { ollamaBaseUrl: 'http://127.0.0.1:1' },
+        { vaultPath: vault, zoteroDataDir: join(vault, 'Zotero') },
+      )
+    },
+    pause() {
+      return { ...state, paused: true }
+    },
+    resume() {
+      return { ...state, paused: false }
+    },
+    runSync: () => Promise.resolve({ ok: true, mirrored: 1 }),
+    runIndex: () => Promise.resolve({ ok: true }),
+    isPaused: () => false,
+  }
+}
+
+test('settings-ui 覆盖：往返一致、只存改过的键、坏 JSON 忽略', () => {
+  const dir = tempDir('settings')
+  try {
+    assert.deepEqual(readSettingsOverride(dir), {})
+    const first = writeSettingsOverride(dir, {
+      ocrDpi: 220,
+      embedModel: 'bge-m4:latest',
+      不存在的键: 1,
+      ignored: 'x',
+    })
+    assert.deepEqual(first, { ocrDpi: 220, embedModel: 'bge-m4:latest' })
+    assert.deepEqual(readSettingsOverride(dir), first)
+    // 第二个补丁与已有键合并，不整体覆盖
+    writeSettingsOverride(dir, { ocrEnabled: false })
+    assert.deepEqual(readSettingsOverride(dir), { ocrDpi: 220, embedModel: 'bge-m4:latest', ocrEnabled: false })
+    // 原子写：没有遗留临时文件
+    assert.equal(existsSync(join(dir, 'settings-ui.json.tmp')), false)
+    // 坏 JSON / 非对象：返回 {}，不抛
+    writeFileSync(join(dir, 'settings-ui.json'), '{{{', 'utf8')
+    assert.doesNotThrow(() => readSettingsOverride(dir))
+    assert.deepEqual(readSettingsOverride(dir), {})
+    writeFileSync(join(dir, 'settings-ui.json'), '[1,2]', 'utf8')
+    assert.deepEqual(readSettingsOverride(dir), {})
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('设置解析优先级：显式 config > settings-ui > 环境变量 > 默认值；非法覆盖值退回下一层', () => {
+  const vault = tempDir('vault')
+  const zotero = join(vault, 'zotero-data')
+  const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+  try {
+    const env = { vaultPath: vault, zoteroDataDir: zotero }
+    writeSettingsOverride(libraryDir, { ocrDpi: 200, ocrModel: 'ui-ocr:latest', chunkChars: 1200 })
+
+    // 第 1 层：显式 config 压过界面覆盖；config 没给的键才用界面值
+    const explicit = resolveLibrarySettings({ ocrDpi: 260, ocrModel: 'config-ocr:latest' }, env)
+    assert.equal(explicit.ocrDpi, 260)
+    assert.equal(explicit.ocrModel, 'config-ocr:latest')
+    assert.equal(explicit.chunkChars, 1200)
+    assert.equal(explicit.vaultPath, vault)
+    assert.equal(explicit.zoteroDataDir, zotero)
+
+    // 第 2 层：没有 config 时界面覆盖压过默认值
+    const fromUi = resolveLibrarySettings({}, env)
+    assert.equal(fromUi.ocrDpi, 200)
+    assert.equal(fromUi.ocrModel, 'ui-ocr:latest')
+    assert.equal(fromUi.embedModel, LIBRARY_DEFAULTS.embedModel)
+
+    // 第 3 层：文件里的非法值走范围收敛/类型校验，退回默认值而不是抛
+    writeFileSync(join(libraryDir, 'settings-ui.json'), JSON.stringify({
+      ocrDpi: 9999, ocrEnabled: 'yes', chunkChars: 'abc', debounceMs: -1, embedBatch: 0,
+    }), 'utf8')
+    const invalid = resolveLibrarySettings({}, env)
+    assert.equal(invalid.ocrDpi, LIBRARY_DEFAULTS.ocrDpi)
+    assert.equal(invalid.ocrEnabled, LIBRARY_DEFAULTS.ocrEnabled)
+    assert.equal(invalid.chunkChars, LIBRARY_DEFAULTS.chunkChars)
+    assert.equal(invalid.debounceMs, LIBRARY_DEFAULTS.debounceMs)
+    assert.equal(invalid.embedBatch, LIBRARY_DEFAULTS.embedBatch)
+
+    // 坏 JSON：同样静默忽略
+    writeFileSync(join(libraryDir, 'settings-ui.json'), '{{{', 'utf8')
+    assert.equal(resolveLibrarySettings({}, env).ocrDpi, LIBRARY_DEFAULTS.ocrDpi)
+
+    // 环境变量层：没有 config/覆盖时 DSH_KNOWLEDGE_VAULT 生效
+    const previous = process.env.DSH_KNOWLEDGE_VAULT
+    try {
+      process.env.DSH_KNOWLEDGE_VAULT = join(vault, 'env-vault')
+      const fromEnv = resolveLibrarySettings({ zoteroDataDir: zotero }, {})
+      assert.equal(fromEnv.vaultPath, join(vault, 'env-vault'))
+      assert.equal(fromEnv.vaultPathSource, 'env')
+      assert.equal(fromEnv.zoteroDataDir, zotero)
+    } finally {
+      if (previous === undefined) delete process.env.DSH_KNOWLEDGE_VAULT
+      else process.env.DSH_KNOWLEDGE_VAULT = previous
+    }
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段与数值', async () => {
+  const fixture = seedLibrary()
+  try {
+    const controller = controllerFor(fixture)
+    const snapshot = await buildSnapshot(controller)
+
+    assert.match(snapshot.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
+    assert.equal(snapshot.vault, fixture.vault)
+    assert.equal(snapshot.zotero, join(fixture.vault, 'Zotero'))
+    assert.equal(snapshot.baseDir, fixture.baseDir)
+    assert.equal(snapshot.busy, null)
+    assert.deepEqual(snapshot.state, {
+      paused: false,
+      pausedAt: null,
+      pendingEvents: 0,
+      lastEventAt: '2025-11-05T02:11:00.000Z',
+      lastSyncAt: '2025-11-05T02:10:00.000Z',
+    })
+    assert.deepEqual(snapshot.index, {
+      name: 'bge-m3-latest-1024',
+      count: 42,
+      docs: 2,
+      pages: 150,
+      mb: 3,
+      dim: 1024,
+      model: 'bge-m3:latest',
+      updatedAt: '2025-11-05T01:54:00.000Z',
+    })
+    // pendingPages = 10+5；donePages = ocr-cache 下 3 个 .md；
+    // secPerPage = 60 秒 / 2 页 = 30；etaHours = 15*30/3600 = 0.125 → 0.1
+    assert.deepEqual(snapshot.ocr, {
+      pendingPages: 15,
+      donePages: 3,
+      pendingDocs: 2,
+      secPerPage: 30,
+      etaHours: 0.1,
+      running: false,
+    })
+    // 最近两条采样距今 >60 秒，所以 state 调用会追加一条
+    assert.equal(snapshot.trend.length, 3)
+    const latest = snapshot.trend[snapshot.trend.length - 1]
+    assert.equal(latest.docs, 2)
+    assert.equal(latest.chunks, 42)
+    assert.equal(latest.ocrPages, 3)
+    assert.equal(latest.pendingPages, 15)
+    assert.ok(Math.abs(latest.t - Date.now()) < 5000)
+    // settings 严格是契约里的 14 个键
+    assert.deepEqual(Object.keys(snapshot.settings).sort(), [
+      'autoSyncOnStart', 'chunkChars', 'debounceMs', 'embedBatch', 'embedModel',
+      'layoutModelPath', 'ocrDpi', 'ocrEnabled', 'ocrModel', 'ocrTimeoutMs',
+      'ollamaBaseUrl', 'pythonExe', 'vaultPath', 'zoteroDataDir',
+    ])
+    assert.equal(snapshot.settings.ocrDpi, LIBRARY_DEFAULTS.ocrDpi)
+    assert.equal(snapshot.settings.embedModel, 'bge-m3:latest')
+    // Ollama 不可用 → 空数组而不是报错
+    assert.deepEqual(snapshot.models, { vision: [], embedding: [] })
+
+    // 60 秒内再次 state：趋势不重复追加；busy='index' 时 running 为真
+    controller.busy = 'index'
+    const second = await buildSnapshot(controller)
+    assert.equal(second.trend.length, 3)
+    assert.equal(second.ocr.running, true)
+  } finally {
+    rmSync(fixture.vault, { recursive: true, force: true })
+  }
+})
+
+test('Snapshot：没有索引时 index 退化为 0 / null', async () => {
+  const vault = tempDir('empty')
+  const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+  const baseDir = join(vault, '04Embedded-vector')
+  try {
+    mkdirSync(libraryDir, { recursive: true })
+    mkdirSync(baseDir, { recursive: true })
+    const controller = {
+      vaultPath: vault,
+      libraryDir,
+      baseDir,
+      busy: null,
+      state: () => ({ paused: false }),
+      settings: resolveLibrarySettings({ ollamaBaseUrl: 'http://127.0.0.1:1' }, { vaultPath: vault, zoteroDataDir: '' }),
+    }
+    const snapshot = await buildSnapshot(controller)
+    assert.deepEqual(snapshot.index, {
+      name: null, count: 0, docs: 0, pages: 0, mb: 0, dim: 0, model: null, updatedAt: null,
+    })
+    assert.deepEqual(snapshot.ocr, {
+      pendingPages: 0, donePages: 0, pendingDocs: 0, secPerPage: null, etaHours: null, running: false,
+    })
+    // 空库也会写入第一条趋势采样
+    assert.equal(snapshot.trend.length, 1)
+    assert.deepEqual(snapshot.trend[0].docs, 0)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('metrics 采样：60 秒节流、超过 2000 行截断、坏行跳过', () => {
+  const dir = tempDir('metrics')
+  try {
+    assert.deepEqual(readMetrics(dir), [])
+    const now = Date.now()
+    let rows = sampleMetrics(dir, { t: now, docs: 1, chunks: 2, ocrPages: 3, pendingPages: 4 })
+    assert.equal(rows.length, 1)
+    assert.equal(readMetrics(dir).length, 1)
+
+    // 60 秒内再采样：跳过，已有数据不被覆盖
+    rows = sampleMetrics(dir, { t: now + 30000, docs: 9, chunks: 9, ocrPages: 9, pendingPages: 9 })
+    assert.equal(rows.length, 1)
+    assert.equal(readMetrics(dir)[0].docs, 1)
+
+    // 超过 60 秒：追加
+    rows = sampleMetrics(dir, { t: now + 60001, docs: 2, chunks: 3, ocrPages: 4, pendingPages: 5 })
+    assert.equal(rows.length, 2)
+    assert.equal(readMetrics(dir).length, 2)
+
+    // 超过 2000 行：只保留最近 2000 行
+    const many = []
+    for (let i = 0; i < 2005; i += 1) {
+      many.push(JSON.stringify({ t: now + i * 1000, docs: i, chunks: i, ocrPages: i, pendingPages: i }))
+    }
+    writeFileSync(join(dir, 'metrics.jsonl'), many.join('\n') + '\n', 'utf8')
+    rows = sampleMetrics(dir, {
+      t: now + 2005 * 1000 + 100000, docs: 1, chunks: 1, ocrPages: 1, pendingPages: 1,
+    })
+    assert.equal(rows.length, 2000)
+    assert.equal(readMetrics(dir).length, 2000)
+    // 保留的是"最近 2000 行"：原第 7 行（i=6）成为新首行
+    assert.equal(readMetrics(dir)[0].docs, 6)
+    assert.equal(existsSync(join(dir, 'metrics.jsonl.tmp')), false)
+
+    // 坏行跳过，合法行照常读出
+    writeFileSync(join(dir, 'metrics.jsonl'), '{{{\n' + JSON.stringify({
+      t: 1, docs: 1, chunks: 2, ocrPages: 3, pendingPages: 4,
+    }) + '\n', 'utf8')
+    assert.equal(readMetrics(dir).length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('registerUiRoutes：注册 4 条 POST 路由，信封与动作语义正确', async () => {
+  const fixture = seedLibrary()
+  try {
+    const controller = controllerFor(fixture)
+    const routes = []
+    const connection = {
+      fetch: {
+        register(definition) {
+          routes.push(definition)
+          return () => {}
+        },
+      },
+    }
+    let injectCalls = 0
+    const ctx = {
+      logger: { error: () => {} },
+      inject(_deps, callback) {
+        injectCalls += 1
+        callback({
+          get: (name) => (name === 'connection' ? connection : undefined),
+          effect: (fn) => {
+            const dispose = fn()
+            return typeof dispose === 'function' ? dispose : () => {}
+          },
+        })
+        return () => {}
+      },
+    }
+
+    const cleanup = registerUiRoutes(controller, ctx)
+    assert.equal(injectCalls, 1)
+    assert.equal(routes.length, 4)
+    assert.deepEqual(routes.map(route => route.path).sort(), [ROUTE_ACT, ROUTE_MODELS, ROUTE_SETTINGS, ROUTE_STATE])
+    for (const route of routes) {
+      assert.deepEqual(route.methods, ['POST'])
+      assert.equal(route.requestBody, 'buffered')
+      assert.equal(typeof route.fetch, 'function')
+    }
+    const routeFor = (path) => routes.find(route => route.path === path)
+
+    // state：成功信封 + 契约快照
+    const stateResponse = await routeFor(ROUTE_STATE).fetch({})
+    const stateEnvelope = await stateResponse.json()
+    assert.equal(stateEnvelope.ok, true)
+    assert.equal(stateEnvelope.value.index.name, 'bge-m3-latest-1024')
+    assert.equal(stateEnvelope.value.ocr.pendingPages, 15)
+
+    // act：非法 action → bad-request 信封
+    const badAct = await routeFor(ROUTE_ACT).fetch({ json: async () => ({ action: 'boom' }) })
+    const badActEnvelope = await badAct.json()
+    assert.equal(badActEnvelope.ok, false)
+    assert.equal(badActEnvelope.error.code, 'bad-request')
+
+    // act sync：立即返回"已开始"，不阻塞
+    const syncAct = await routeFor(ROUTE_ACT).fetch({ json: async () => ({ action: 'sync' }) })
+    const syncEnvelope = await syncAct.json()
+    assert.equal(syncEnvelope.ok, true)
+    assert.match(syncEnvelope.value.message, /已开始同步/)
+
+    // settings：保存 patch 到 settings-ui.json，返回应用后的新 Settings
+    const settingsResponse = await routeFor(ROUTE_SETTINGS).fetch({ json: async () => ({ patch: { ocrDpi: 200 } }) })
+    const settingsEnvelope = await settingsResponse.json()
+    assert.equal(settingsEnvelope.ok, true)
+    assert.equal(settingsEnvelope.value.ocrDpi, 200)
+    assert.equal(readSettingsOverride(fixture.libraryDir).ocrDpi, 200)
+
+    // settings：坏 patch → bad-request，不落盘
+    const badSettings = await routeFor(ROUTE_SETTINGS).fetch({ json: async () => ({ patch: 42 }) })
+    const badSettingsEnvelope = await badSettings.json()
+    assert.equal(badSettingsEnvelope.ok, false)
+    assert.equal(badSettingsEnvelope.error.code, 'bad-request')
+
+    // models：Ollama 不可用 → 空数组
+    const modelsResponse = await routeFor(ROUTE_MODELS).fetch({})
+    const modelsEnvelope = await modelsResponse.json()
+    assert.equal(modelsEnvelope.ok, true)
+    assert.deepEqual(modelsEnvelope.value, { vision: [], embedding: [] })
+
+    // 清理函数可重复调用
+    assert.doesNotThrow(() => {
+      cleanup()
+      cleanup()
+    })
+  } finally {
+    rmSync(fixture.vault, { recursive: true, force: true })
+  }
+})
+
+test('registerUiRoutes：connection 不存在时静默跳过且清理安全', () => {
+  let injected = 0
+  const ctx = {
+    logger: { error: () => {} },
+    inject(_deps, callback) {
+      injected += 1
+      callback({ get: () => null, effect: () => () => {} })
+      return () => {}
+    },
+  }
+  const cleanup = registerUiRoutes({ state: () => ({}), settings: {} }, ctx)
+  assert.equal(injected, 1)
+  assert.equal(typeof cleanup, 'function')
+  assert.doesNotThrow(() => {
+    cleanup()
+    cleanup()
+  })
+  // 没有 ctx 时也只返回空清理函数
+  const noop = registerUiRoutes({}, undefined)
+  assert.doesNotThrow(() => noop())
+})

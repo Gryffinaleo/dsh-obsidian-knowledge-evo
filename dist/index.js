@@ -10,6 +10,7 @@ import { startGovernanceInteraction } from './governance-interaction.js'
 import { startModelStages, stopModelStages } from './model-stage.js'
 import { createLibraryController, registerLibrary, startLibraryWatcher } from './library/controller.js'
 import { resolveLibrarySettings } from './library/settings.js'
+import { registerUiRoutes } from './library/ui.js'
 
 export const name = 'dsh-obsidian-knowledge-evo'
 export const inject = ['agentLoop','workspaceRegistry','tools']
@@ -38,7 +39,7 @@ export async function apply(ctx,platformConfig){
   ensureRuntimeDirectories(paths)
   console.log(`[obsidian-knowledge-evo] plugin loaded | build=${BUILD} | vault=${vaultPath}`)
   startModelStages(ctx)
-  let sweep,stopWatcher,stopHealth,stopGovernance,stopGovernanceInteraction,stopLibraryWatcher,disposeLibraryTools,disposed=false
+  let sweep,stopWatcher,stopHealth,stopGovernance,stopGovernanceInteraction,stopLibraryWatcher,disposeLibraryTools,disposeLibraryUi,disposed=false
   const cleanup=()=>{
     if(disposed)return
     disposed=true
@@ -48,6 +49,7 @@ export async function apply(ctx,platformConfig){
     try{stopGovernance?.()}catch{}
     try{stopGovernanceInteraction?.()}catch{}
     try{stopLibraryWatcher?.()}catch{}
+    try{disposeLibraryUi?.()}catch{}
     try{disposeLibraryTools?.()}catch{}
     stopModelStages(ctx)
   }
@@ -58,10 +60,12 @@ export async function apply(ctx,platformConfig){
   // —— 文献子系统（不依赖工作区）——
   try{
     const librarySettings=resolveLibrarySettings(platformConfig,{vaultPath})
-    const controller=createLibraryController({ctx,settings:librarySettings,vaultPath,libraryDir:paths.LIBRARY,logger:ctx.logger??console})
+    const controller=createLibraryController({ctx,settings:librarySettings,platformConfig,vaultPath,libraryDir:paths.LIBRARY,logger:ctx.logger??console})
     disposeLibraryTools=registerLibrary(controller,ctx)
     const watcher=startLibraryWatcher(controller,ctx)
     stopLibraryWatcher=()=>watcher.stop()
+    // 界面接口：connection 服务缺失时 registerUiRoutes 自己跳过，不影响文献功能。
+    disposeLibraryUi=registerUiRoutes(controller,ctx)
     console.log('[obsidian-knowledge-evo] 文献库就绪 | zotero='+(librarySettings.zoteroDataDir||'未发现')+' | 向量目录='+controller.baseDir+' | 触发='+(watcher.disabled?'未启动（Zotero 数据目录不可用）':'文件事件')+(librarySettings.autoSyncOnStart?'+启动补跑':''))
   }catch(error){
     console.error('[obsidian-knowledge-evo] 文献子系统初始化失败',error)

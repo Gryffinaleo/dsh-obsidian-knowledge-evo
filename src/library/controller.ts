@@ -26,6 +26,7 @@ import {
   searchIndex,
 } from './pipeline.js'
 import { describeState, readState, updateState } from './state.js'
+import { resolveLibrarySettings } from './settings.js'
 import { syncLibrary } from './sync.js'
 import { MISSING_SERVICE_HINT, createZoteroReader } from './zotero.js'
 import { watchZotero } from './watch.js'
@@ -40,10 +41,10 @@ function bullet(rows) {
 }
 
 /**
- * @param {{ctx:object, settings:object, vaultPath:string, libraryDir:string, logger?:object}} options
+ * @param {{ctx:object, settings:object, platformConfig?:object, vaultPath:string, libraryDir:string, logger?:object}} options
  */
 export function createLibraryController(options) {
-  const { ctx, settings, vaultPath, libraryDir } = options
+  const { ctx, vaultPath, libraryDir } = options
   const logger = options.logger ?? console
   const baseDir = join(vaultPath, VECTOR_DIR)
   const runtime = ensureRuntime(runtimePaths({ VAULT: vaultPath, LIBRARY: libraryDir, LIBRARY_LOGS: join(libraryDir, 'logs') }))
@@ -51,11 +52,21 @@ export function createLibraryController(options) {
   let cachedPython = null
   const counters = { events: 0, syncs: 0, indexRuns: 0 }
 
+  /**
+   * 运行期设置：每次用到都重新解析，界面保存的 settings-ui.json 因此立即生效。
+   * 给了 platformConfig 时按「配置 > 界面覆盖 > 环境变量 > 自动发现 > 默认」解析；
+   * 只传 settings 的旧调用方保持原有行为。
+   */
+  function currentSettings() {
+    if (options.platformConfig !== undefined) return resolveLibrarySettings(options.platformConfig, { vaultPath })
+    return options.settings ?? resolveLibrarySettings(undefined, { vaultPath })
+  }
+
   const state = () => readState(libraryDir)
 
   async function python() {
     if (cachedPython) return cachedPython
-    cachedPython = await resolvePython(settings)
+    cachedPython = await resolvePython(currentSettings())
     return cachedPython
   }
 
@@ -74,7 +85,7 @@ export function createLibraryController(options) {
         notePath: record.notePath ?? '',
       }))
     if (mirrored.length) return mirrored
-    const storage = join(settings.zoteroDataDir || '', 'storage')
+    const storage = join(currentSettings().zoteroDataDir || '', 'storage')
     return discoverStorageDocs(storage)
   }
 
@@ -93,7 +104,7 @@ export function createLibraryController(options) {
       const exe = await python()
       const summary = await buildIndex({
         docs,
-        settings,
+        settings: currentSettings(),
         runtime,
         baseDir,
         pythonExe: exe,
@@ -117,7 +128,7 @@ export function createLibraryController(options) {
       const current = state()
       const summary = await syncLibrary({
         reader,
-        settings,
+        settings: currentSettings(),
         vault: vaultPath,
         state: current,
         libraryDir,
@@ -147,7 +158,7 @@ export function createLibraryController(options) {
   async function runSearch(input = {}) {
     const exe = await python()
     return searchIndex({
-      settings,
+      settings: currentSettings(),
       baseDir,
       query: input.query,
       top: Number(input.top) || 8,
@@ -157,7 +168,9 @@ export function createLibraryController(options) {
   }
 
   return {
-    settings,
+    get settings() {
+      return currentSettings()
+    },
     vaultPath,
     libraryDir,
     baseDir,
@@ -194,7 +207,7 @@ export function createLibraryController(options) {
     },
     async doctor() {
       const exe = await python().catch(() => '')
-      return doctorReport({ settings: { ...settings, pythonExe: exe }, runtime, baseDir })
+      return doctorReport({ settings: { ...currentSettings(), pythonExe: exe }, runtime, baseDir })
     },
   }
 }
