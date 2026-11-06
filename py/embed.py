@@ -148,6 +148,26 @@ def repair(index: str, dim: int, rows: list[dict]) -> list[dict]:
     return rows
 
 
+def doc_chunks_match(rows: list[dict], doc_id: str, incoming: list[dict]) -> bool:
+    """True when the document's indexed chunks are already exactly `incoming`.
+
+    `--replace-doc` normally drops every row of the document and re-adds it.
+    When only `needsOcr` changed and the text did not, that means re-embedding
+    a whole book for nothing; this check lets the caller skip the drop.
+    """
+    current = {row.get("id"): row for row in rows if row.get("docId") == doc_id and row.get("id")}
+    if len(current) != len(incoming):
+        return False
+    for chunk in incoming:
+        cid = chunk.get("id")
+        if not cid:
+            return False
+        row = current.get(cid)
+        if row is None or row.get("h") != chunk.get("h"):
+            return False
+    return True
+
+
 def drop_doc(index: str, dim: int, rows: list[dict], doc_id: str) -> list[dict]:
     """Remove every row of one document, compacting both files."""
     keep = [i for i, row in enumerate(rows) if row.get("docId") != doc_id]
@@ -212,6 +232,22 @@ def run(args) -> dict:
         rows = []
 
     if args.replace_doc:
+        if doc_chunks_match(rows, args.replace_doc, incoming):
+            # 只是 needsOcr 变了、文本没变：旧行原样保留，整篇重嵌入没有必要。
+            summary = {
+                "ok": True,
+                "model": args.model,
+                "dim": dim,
+                "indexDir": index,
+                "added": 0,
+                "updated": 0,
+                "skipped": len(incoming),
+                "pending": 0,
+                "count": len(rows),
+                "unchanged": True,
+                "seconds": round(time.time() - started, 1),
+            }
+            return summary
         rows = drop_doc(index, dim, rows, args.replace_doc)
     existing = {row.get("id"): i for i, row in enumerate(rows) if row.get("id")}
 

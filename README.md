@@ -27,6 +27,7 @@
 - **本地全链路** — PyMuPDF 取文本 → DocLayout-YOLO 定位图/表/公式 → 本地 Ollama 视觉模型 OCR → bge-m3 嵌入。不调用任何云端解析服务，断网可用。
 - **页码级引用** — 分块**永不跨页**，检索结果直接给 `[[笔记]] · p.12 · [@citekey]`，不会把你引到"大概某处"。
 - **增量且可续跑** — PDF 按 `size+mtime` 短路、OCR 按页缓存、向量按块 id 原地覆盖。中断十次也不必从头再来。
+- **进度看得见** — 面板与 `/lit status` 会显示"正在扫哪一篇 Zotero 文献、第几页、本篇 OCR 几/几"，逐页日志写在 `.dsh/runtime/library/logs/ocr-*.log`；卡住有停滞看门狗，不会整条队列沉默。
 - **事件驱动，无定时器** — 监听 Zotero 的 `zotero.sqlite-wal` 与 `storage/`，5 秒防抖；可随时暂停/恢复，暂停期间只计数、不改文件。
 - **不覆盖你的笔记** — 镜像笔记里只有 `<!-- ls:begin --> … <!-- ls:end -->` 受管区块由插件重写，其余内容一字不动；删除一律进 `.trash/`。
 - **模型随便换** — OCR 模型、嵌入模型、Ollama 地址、python 解释器都是配置项；换嵌入模型自动新开索引目录，旧索引保留可回退。
@@ -46,7 +47,7 @@ E:\Obsidian-Database\.dsh\plugins\dsh-obsidian-knowledge-evo
 plugin_manager  action: install_bundle  target: <上面这个绝对路径>
 ```
 
-装完重启 `dsh web`：侧栏出现插件行，设置页出现 14 个配置项，同时注册 8 个 `lit_*` 工具和 `/lit` 命令。
+装完重启 `dsh web`：侧栏出现插件行，设置页出现 15 个配置项，同时注册 8 个 `lit_*` 工具和 `/lit` 命令。
 
 **前置条件**
 
@@ -79,6 +80,8 @@ plugin_manager  action: install_bundle  target: <上面这个绝对路径>
 | 分块 | `py/chunk.py` | 页内块；删页眉页脚、拼回断行、识别章节标题 |
 | 嵌入 | `py/embed.py` | `vectors.f32`（float32，L2 归一化，可原地覆盖） |
 | 检索 | `py/search.py` | 余弦 + 字面命中加成，输出引文行 |
+
+OCR 队列按"待补页数"升序处理（小文献先完成，大书排后面）。单页失败写入 `*.fail.json` 并计入 `needsOcr`，下一轮重试；同一页连续 3 次失败才放弃，并在面板与 `/lit status` 里单独计数。提取器语义有版本号，旧版页面缓存会被自动重建，不会把"已经 OCR 完的书"永远当成待办。
 
 ```
 04Embedded-vector/
@@ -132,7 +135,7 @@ ELECTRON_RUN_AS_NODE=1 "D:/DeepSeekHarness/DeepSeek Harness.exe" --test tests/*.
 ## 相关
 
 - [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) — 宿主运行时
-- `dsh-zotero` — 文献库读写与 library 组件
+- [dsh-zotero](https://github.com/Hongcheng-LI/dsh-zotero) — 文献库读写与 library 组件
 - [DocLayout-YOLO](https://github.com/opendatalab/DocLayout-YOLO) — 版面检测权重
 - [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) — 默认嵌入模型
 

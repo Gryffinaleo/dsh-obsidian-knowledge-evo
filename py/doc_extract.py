@@ -12,11 +12,23 @@ page and recorded per page:
     resumes instead of starting over, and switching models does not throw the
     old work away.
 
+A failed OCR attempt is **not** cached as text: it leaves a `*.fail.json`
+sidecar with the attempt count, so the page is retried next pass and gives up
+(after `MAX_OCR_ATTEMPTS`) instead of looping forever.  Cache entries shorter
+than `MIN_CACHE_CHARS` are treated as misses, because older builds cached empty
+answers on failure.
+
+Progress is streamed to stderr as marker-prefixed JSON lines so the host can
+tell the user which document and page is being scanned right now:
+
+  @@LIT_PROGRESS@@{"kind":"doc","pages":1183,"ocrTotal":54}
+  @@LIT_PROGRESS@@{"kind":"page","page":55,"pages":1183,"ocr":true,...}
+
 Output is the page JSONL that `chunk.py` consumes:
   {"page":1,"text":"...","source":"text","chars":812}
 
 Usage:
-  python doc_extract.py --pdf <file> --doc-id <key> --out pages.jsonl \
+  python doc_extract.py --pdf <file> --doc-id <key> --out pages.jsonl \\
       [--ocr-cache <dir>] [--ocr-model deepseek-ocr:latest] [--no-ocr] [--max-pages 0]
 """
 from __future__ import annotations
@@ -38,6 +50,78 @@ except ImportError:  # pragma: no cover
     print(json.dumps({"ok": False, "error": "pymupdf 未安装：pip install pymupdf"}))
     raise SystemExit(2)
 
+# 提取语义变更时必须 +1：pages/<docId>.meta.json 里会记下这个号，
+# 宿主只复用版本一致的缓存（否则旧 needsOcr 会像 2YCBVG2H 那样永远"待办"）。
+EXTRACTOR_VERSION = 2
+MIN_CACHE_CHARS = 10
+MAX_OCR_ATTEMPTS = 3
+PROGRESS_MARKER = "@@LIT_PROGRESS@@"
+
+
+def progress(payload):
+    """One machine-readable progress line on stderr; stdout stays reserved for the result."""
+    try:
+        sys.stderr.write(PROGRESS_MARKER + json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 - progress must never break extraction
+        pass
+
+
+def read_cache(path):
+    """Cached page text, or None when missing/empty (older builds cached failures as "")."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read().strip()
+    except Exception:  # noqa: BLE001
+        return None
+    return text if len(text) >= MIN_CACHE_CHARS else None
+
+
+def read_attempts(path):
+    if not os.path.isfile(path):
+        return 0
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return int(json.load(fh).get("attempts") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def write_failure(path, page, attempts, error):
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"page": page, "attempts": attempts, "error": error[-400:],
+                       "at": time.strftime("%Y-%m-%dT%H:%M:%S")}, fh, ensure_ascii=False)
+    except Exception:  # noqa: BLE001 - a sidecar failure must not fail the page
+        pass
+
+
+def remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def prescan(doc, limit, min_text_chars):
+    """Extract the text layer once and count the pages that still need OCR.
+
+    Reading the text layer is milliseconds per page even for a 1000-page scan,
+    so doing it up front is cheap and lets every progress line carry an honest
+    "OCR n/total" denominator.  The extracted strings are reused by the main
+    loop, so pages are not opened twice.
+    """
+    texts = []
+    ocr_total = 0
+    for page_no in range(limit):
+        body = page_text(doc[page_no]).strip()
+        texts.append(body)
+        if len(body) < min_text_chars:
+            ocr_total += 1
+    return texts, ocr_total
+
 
 def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout, use_ocr, min_text_chars,
         max_pages):
@@ -48,58 +132,98 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
     digest = ocr_mod.pdf_digest(pdf) if use_ocr else ""
     if use_ocr:
         os.makedirs(ocr_cache, exist_ok=True)
+    texts, ocr_total = prescan(doc, limit, min_text_chars)
+    progress({"kind": "doc", "docId": doc_id, "pages": limit, "totalPages": total,
+              "textPages": limit - ocr_total, "ocrTotal": ocr_total if use_ocr else 0,
+              "extractor": EXTRACTOR_VERSION})
     rows = []
     text_pages = 0
     ocr_pages = 0
     cached_pages = 0
     needs_ocr = 0
     failed = 0
+    given_up = 0
+    failed_pages = []
     for page_no in range(1, limit + 1):
         page = doc[page_no - 1]
-        body = page_text(page).strip()
+        body = texts[page_no - 1]
         source = "text"
         low_text = len(body) < min_text_chars
         page_ocr_failed = False
+        cache_hit = False
+        page_seconds = 0.0
+        count_needed = False
         if low_text and use_ocr:
+            source = "ocr"
             key = ocr_mod.cache_key(digest, page_no, model, prompt, dpi)
             cache_path = os.path.join(ocr_cache, key + ".md")
-            if os.path.exists(cache_path):
-                body = open(cache_path, encoding="utf-8").read().strip()
+            fail_path = os.path.join(ocr_cache, key + ".fail.json")
+            cached = read_cache(cache_path)
+            if cached is not None:
+                body = cached
                 cached_pages += 1
+                cache_hit = True
+                ocr_pages += 1
+                remove_file(fail_path)
             else:
+                attempts = read_attempts(fail_path) + 1
+                page_started = time.time()
                 try:
                     pix = page.get_pixmap(dpi=dpi)
                     raw, _, _ = ocr_mod.ocr_page(host, model, pix.tobytes("png"), prompt, num_ctx, timeout)
                 except Exception as exc:  # noqa: BLE001 - one bad page must not kill the document
                     failed += 1
                     page_ocr_failed = True
-                    print("[extract] p%d OCR 失败: %s" % (page_no, exc), file=sys.stderr)
+                    failed_pages.append(page_no)
+                    write_failure(fail_path, page_no, attempts, str(exc))
+                    print("[extract] p%d OCR 失败（第 %d 次）: %s" % (page_no, attempts, exc), file=sys.stderr)
                     raw = ""
-                os.makedirs(ocr_cache, exist_ok=True)
-                with open(cache_path, "w", encoding="utf-8", newline="\n") as fh:
-                    fh.write(raw)
-                body = raw.strip()
-            source = "ocr"
-            ocr_pages += 1
-        elif source == "text":
+                page_seconds = round(time.time() - page_started, 1)
+                text = (raw or "").strip()
+                if text:
+                    os.makedirs(ocr_cache, exist_ok=True)
+                    with open(cache_path, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(raw)
+                    remove_file(fail_path)
+                    body = text
+                    ocr_pages += 1
+                else:
+                    body = ""
+                    if not page_ocr_failed:
+                        # 空回答同样算失败：否则会被当成"已 OCR"的空白页。
+                        failed += 1
+                        page_ocr_failed = True
+                        failed_pages.append(page_no)
+                        write_failure(fail_path, page_no, attempts, "OCR 返回空文本")
+                if page_ocr_failed:
+                    if attempts >= MAX_OCR_ATTEMPTS:
+                        given_up += 1
+                        count_needed = False
+                    else:
+                        count_needed = True
+        elif low_text:
+            # OCR 关着：这一页缺文本，下次补 OCR 必须重新选中这篇。
+            count_needed = True
+        if source == "text":
             text_pages += 1
-        # needsOcr 记的是"这一遍之后仍然缺文本、下次还得再来"的页数：
-        #  - OCR 关着：缺就算；
-        #  - OCR 开着但这一页失败：算，下次重试；
-        #  - OCR 开着且真的跑过（含缓存命中）：不算，否则 --ocr-pending 会永远选中同一篇、
-        #    面板上的"待处理页"也永远不动。
-        if low_text and (not use_ocr or page_ocr_failed):
+        if count_needed:
             needs_ocr += 1
         rows.append({"page": page_no, "text": body, "source": source, "chars": len(body)})
-        if page_no % 25 == 0:
-            print("[extract] %d/%d 页 (ocr=%d)" % (page_no, limit, ocr_pages), file=sys.stderr)
+        if (low_text and use_ocr) or page_no % 25 == 0 or page_no == limit:
+            progress({"kind": "page", "page": page_no, "pages": limit, "ocr": bool(low_text and use_ocr),
+                      "cached": cache_hit, "failed": page_ocr_failed, "ocrDone": ocr_pages,
+                      "ocrFailed": failed, "ocrSkipped": given_up,
+                      "elapsed": page_seconds})
     doc.close()
     parent = os.path.dirname(os.path.abspath(out))
     if parent:
         os.makedirs(parent, exist_ok=True)
     write_jsonl(out, rows)
+    # 部分页失败也照常返回：失败的页已经记进 needsOcr，下一轮只补这些页，
+    # 整篇失败会让它前面的 OCR 白跑、也让队列永远卡在同一篇。
     return {
-        "ok": failed == 0,
+        "ok": True,
+        "extractor": EXTRACTOR_VERSION,
         "docId": doc_id,
         "pdf": pdf,
         "out": out,
@@ -110,6 +234,8 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
         "needsOcr": needs_ocr,
         "ocrCached": cached_pages,
         "ocrFailed": failed,
+        "ocrSkipped": given_up,
+        "failedPages": failed_pages[:50],
         "chars": sum(row["chars"] for row in rows),
         "seconds": round(time.time() - started, 1),
     }
@@ -126,7 +252,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--dpi", type=int, default=150)
     ap.add_argument("--num-ctx", type=int, default=8192)
     ap.add_argument("--prompt", default=ocr_mod.DEFAULT_PROMPT)
-    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--min-text-chars", type=int, default=ocr_mod.MIN_TEXT_CHARS)
     ap.add_argument("--max-pages", type=int, default=0)
     ap.add_argument("--no-ocr", action="store_true")

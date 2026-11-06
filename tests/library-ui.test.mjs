@@ -41,7 +41,9 @@ function seedLibrary() {
   }), 'utf8')
   writeFileSync(join(indexDir, 'vectors.f32'), Buffer.alloc(3 * 1048576))
   mkdirSync(join(libraryDir, 'ocr-cache'), { recursive: true })
-  for (const name of ['a.md', 'b.md', 'c.md']) writeFileSync(join(libraryDir, 'ocr-cache', name), 'page', 'utf8')
+  // 正常页缓存要够长；空文件是旧版本失败时留下的残渣，不能被算成"已完成"。
+  for (const name of ['a.md', 'b.md', 'c.md']) writeFileSync(join(libraryDir, 'ocr-cache', name), 'page text with real content', 'utf8')
+  writeFileSync(join(libraryDir, 'ocr-cache', 'empty.md'), '', 'utf8')
   const now = Date.now()
   writeFileSync(join(libraryDir, 'metrics.jsonl'), [
     JSON.stringify({ t: now - 720000, docs: 1, chunks: 10, ocrPages: 0, pendingPages: 20 }),
@@ -195,13 +197,15 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
       model: 'bge-m3:latest',
       updatedAt: '2025-11-05T01:54:00.000Z',
     })
-    // pendingPages = 10+5；donePages = ocr-cache 下 3 个 .md；
+    // pendingPages = 10+5；donePages = ocr-cache 下 3 个有效 .md（空文件不算）；
     // 正增量 3 个（0→1、1→2 各 60 秒；2→3 是本次调用追加的采样）→ 中位数 60 秒/页；
     // etaHours = 15*60/3600 = 0.25 → 0.3
     assert.deepEqual({
       pendingPages: snapshot.ocr.pendingPages,
       donePages: snapshot.ocr.donePages,
       pendingDocs: snapshot.ocr.pendingDocs,
+      failedPages: snapshot.ocr.failedPages,
+      givenUpPages: snapshot.ocr.givenUpPages,
       secPerPage: snapshot.ocr.secPerPage,
       etaHours: snapshot.ocr.etaHours,
       running: snapshot.ocr.running,
@@ -209,10 +213,14 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
       pendingPages: 15,
       donePages: 3,
       pendingDocs: 2,
+      failedPages: 0,
+      givenUpPages: 0,
       secPerPage: 60,
       etaHours: 0.3,
       running: true,
     })
+    // 还没有 progress.json → progress 为 null
+    assert.equal(snapshot.progress, null)
     assert.match(snapshot.ocr.lastAdvanceAt, /^\d{4}-\d{2}-\d{2}T/)
     assert.ok(snapshot.ocr.advancePerHour > 0)
     // Zotero 服务不可达（假控制器没给 ctx）→ 诊断块存在且标 missing
@@ -225,11 +233,11 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
     assert.equal(latest.ocrPages, 3)
     assert.equal(latest.pendingPages, 15)
     assert.ok(Math.abs(latest.t - Date.now()) < 5000)
-    // settings 严格是契约里的 14 个键
+    // settings 严格是契约里的 15 个键
     assert.deepEqual(Object.keys(snapshot.settings).sort(), [
       'autoSyncOnStart', 'chunkChars', 'debounceMs', 'embedBatch', 'embedModel',
-      'layoutModelPath', 'ocrDpi', 'ocrEnabled', 'ocrModel', 'ocrTimeoutMs',
-      'ollamaBaseUrl', 'pythonExe', 'vaultPath', 'zoteroDataDir',
+      'layoutModelPath', 'ocrDpi', 'ocrEnabled', 'ocrModel', 'ocrStallTimeoutMs',
+      'ocrTimeoutMs', 'ollamaBaseUrl', 'pythonExe', 'vaultPath', 'zoteroDataDir',
     ])
     assert.equal(snapshot.settings.ocrDpi, LIBRARY_DEFAULTS.ocrDpi)
     assert.equal(snapshot.settings.embedModel, 'bge-m3:latest')
@@ -266,7 +274,8 @@ test('Snapshot：没有索引时 index 退化为 0 / null', async () => {
       name: null, count: 0, docs: 0, pages: 0, mb: 0, dim: 0, model: null, updatedAt: null,
     })
     assert.deepEqual(snapshot.ocr, {
-      pendingPages: 0, donePages: 0, pendingDocs: 0, secPerPage: null, etaHours: null,
+      pendingPages: 0, donePages: 0, pendingDocs: 0, failedPages: 0, givenUpPages: 0,
+      secPerPage: null, etaHours: null,
       running: false, lastAdvanceAt: null, advancePerHour: null,
     })
     // 空库也会写入第一条趋势采样
@@ -429,4 +438,106 @@ test('registerUiRoutes：connection 不存在时静默跳过且清理安全', ()
   // 没有 ctx 时也只返回空清理函数
   const noop = registerUiRoutes({}, undefined)
   assert.doesNotThrow(() => noop())
+})
+
+test('Snapshot.progress：新鲜进度 → running，当前文献/页码透传', async () => {
+  const fixture = seedLibrary()
+  try {
+    const controller = controllerFor(fixture)
+    const now = Date.now()
+    writeFileSync(join(fixture.libraryDir, 'progress.json'), JSON.stringify({
+      state: 'running',
+      action: 'index',
+      docId: 'KCFYG7KU',
+      title: '无线电电子学计量',
+      docIndex: 2,
+      docTotal: 32,
+      phase: 'extract:page',
+      pages: { done: 55, total: 972, ocrDone: 40, ocrTotal: 966 },
+      lastPage: { no: 55, ocr: true, cached: false, seconds: 42.5 },
+      startedAt: new Date(now - 60000).toISOString(),
+      updatedAt: new Date(now - 1000).toISOString(),
+    }), 'utf8')
+
+    const snapshot = await buildSnapshot(controller)
+    assert.equal(snapshot.progress.state, 'running')
+    assert.equal(snapshot.progress.docId, 'KCFYG7KU')
+    assert.equal(snapshot.progress.title, '无线电电子学计量')
+    assert.equal(snapshot.progress.docIndex, 2)
+    assert.equal(snapshot.progress.docTotal, 32)
+    assert.equal(snapshot.progress.phase, 'extract:page')
+    assert.deepEqual(snapshot.progress.pages, { done: 55, total: 972, ocrDone: 40, ocrTotal: 966 })
+    assert.equal(snapshot.progress.lastPage.no, 55)
+    // 进度新鲜 → 即使 ocrPages 这一分钟没增长也算在跑
+    assert.equal(snapshot.ocr.running, true)
+    // 趋势里已有 3 个采样点 → 仍用中位数速率（60 秒/页），不被单页耗时覆盖
+    assert.equal(snapshot.ocr.secPerPage, 60)
+  } finally {
+    rmSync(fixture.vault, { recursive: true, force: true })
+  }
+})
+
+test('Snapshot.progress：写着 running 但两分钟没更新 → stale，running 为 false', async () => {
+  const fixture = seedLibrary()
+  try {
+    const controller = controllerFor(fixture)
+    const stale = Date.now() - 10 * 60 * 1000
+    writeFileSync(join(fixture.libraryDir, 'progress.json'), JSON.stringify({
+      state: 'running',
+      action: 'index',
+      docId: '2YCBVG2H',
+      title: 'LabVIEW 虚拟仪器项目开发与实践',
+      docIndex: 1,
+      docTotal: 32,
+      phase: 'extract:page',
+      pages: { done: 1183, total: 1183, ocrDone: 54, ocrTotal: 54 },
+      lastPage: { no: 1183, ocr: true, cached: true, seconds: 0 },
+      startedAt: new Date(stale).toISOString(),
+      updatedAt: new Date(stale).toISOString(),
+    }), 'utf8')
+
+    const snapshot = await buildSnapshot(controller)
+    assert.equal(snapshot.progress.state, 'stale')
+    assert.equal(snapshot.ocr.running, false)
+    // 进度里带着"上次停在哪"，面板不至于一片空白
+    assert.equal(snapshot.progress.docId, '2YCBVG2H')
+    assert.equal(snapshot.progress.pages.done, 1183)
+  } finally {
+    rmSync(fixture.vault, { recursive: true, force: true })
+  }
+})
+
+test('Snapshot.ocr：没有趋势采样时用最近一页耗时兜底算速率和 ETA', async () => {
+  const vault = tempDir('fallback')
+  const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+  const baseDir = join(vault, '04Embedded-vector')
+  try {
+    mkdirSync(libraryDir, { recursive: true })
+    mkdirSync(baseDir, { recursive: true })
+    writeFileSync(join(baseDir, 'docs.jsonl'), JSON.stringify({ docId: 'A', fingerprint: 'f', needsOcr: 100 }) + '\n', 'utf8')
+    const now = Date.now()
+    writeFileSync(join(libraryDir, 'progress.json'), JSON.stringify({
+      state: 'running',
+      docId: 'A',
+      phase: 'extract:page',
+      pages: { done: 3, total: 100, ocrTotal: 100, ocrDone: 3 },
+      lastPage: { no: 3, ocr: true, cached: false, seconds: 36 },
+      updatedAt: new Date(now - 500).toISOString(),
+    }), 'utf8')
+    const controller = {
+      vaultPath: vault,
+      libraryDir,
+      baseDir,
+      busy: 'index',
+      state: () => ({ paused: false }),
+      settings: resolveLibrarySettings({ ollamaBaseUrl: 'http://127.0.0.1:1' }, { vaultPath: vault, zoteroDataDir: '' }),
+    }
+    const snapshot = await buildSnapshot(controller)
+    assert.equal(snapshot.ocr.secPerPage, 36)
+    // 100 页 * 36 秒 / 3600 = 1 小时
+    assert.equal(snapshot.ocr.etaHours, 1)
+    assert.equal(snapshot.ocr.running, true)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
 })

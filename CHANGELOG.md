@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## 2.0.1 — OCR 队列停摆与进度可见性（2026-11-05）
+
+### 修复：OCR 进度停在 54 页
+- **提取器版本化**：`py/doc_extract.py` 增加 `EXTRACTOR_VERSION=2` 并写进 `pages/<docId>.meta.json`；宿主只复用版本一致的缓存。此前 11:06 写下的旧 meta 把已完成 OCR 的 `2YCBVG2H`（54 页）永远记成 `needsOcr=54`，每轮都重跑 + 整篇重嵌，后面的 31 篇（含 966 页扫描书）永远轮不到。
+- **`needsOcr` 以本次提取为准**：OCR 跑过的页不再计入待办；失败页计入并在下一轮重试。
+- **空缓存不再算完成**：读取 <10 字符的页缓存视为未命中并重 OCR；OCR 失败不再写空 `.md`，改写 `*.fail.json` 记录尝试次数，连续 3 次失败才放弃。
+- **失败不废整篇**：部分页失败时 `doc_extract.py` 返回 `ok:true` + `ocrFailed`/`failedPages`，分块与嵌入照常进行。
+- **不白嵌**：`py/embed.py` 的 `--replace-doc` 先比对新旧分块，完全一致就跳过整篇重嵌。
+- **队列按待补页数升序**：小文献先完成，面板能看到完成数增长。
+- **修好自动索引**：`runSync` 内部续跑 `runIndex` 不再被自己的 `busy='sync'` 挡掉（此前事件驱动链永远走不到建索引）。
+- **跨进程锁** `.dsh/runtime/library/index.lock`：插件与 `scripts/build-index.mjs` 不会同时 OCR。
+- **停滞看门狗**：python 子进程 5 分钟无输出即杀；`ocrTimeoutMs` 改为**单页**超时（默认 10 分钟）。
+
+### 新增：当前扫到哪一篇
+- python 通过 stderr 输出 `@@LIT_PROGRESS@@` 结构化进度（先预扫统计本篇需 OCR 页数）。
+- 控制器写 `progress.json`（原子、节流 1 秒）与逐页日志 `logs/ocr-YYYY-MM-DD.log`。
+- `Snapshot` 新增 `progress`（docId / 标题 / 第几篇 / 页码 / 本篇 OCR 进度 / 最近一页耗时）；面板新增「当前文献」小节。
+- `lit_status` 增加"当前：…"一行；`/lit` 输出与面板共用同一套 OCR 计数口径。
+- 进程被杀后进度会标成 `stale`，面板显示"上次停在…"，而不是假装还在跑。
+
+### 测试
+- 新增 `tests/library-progress.test.mjs`：进度写入/日志/进度行解析/提取器版本/排序/任务槽/锁/OCR 统计。
+- 扩展 `tests/library-ui.test.mjs`：`Snapshot.progress`、`stale` 判定、速率回退、空缓存排除。
+
 ## 2.0.0 — 双子系统（2026-11-04）
 
 ### govern（由 1.0.0 迁入）

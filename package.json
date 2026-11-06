@@ -1,6 +1,6 @@
 {
   "name": "dsh-obsidian-knowledge-evo",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -25,7 +25,7 @@
     "README.md",
     "CHANGELOG.md"
   ],
-  "description": "DeepSeek Harness Desktop 插件：Obsidian 知识进化治理 + Zotero 文献库镜像/解析/向量检索。",
+  "description": "DeepSeek Harness Desktop Plugin: Obsidian Knowledge Evolution Governance and Zotero Literature Library Mirror/Analysis/Vector Search.",
   "license": "MIT",
   "dsh": {
     "bundle": {

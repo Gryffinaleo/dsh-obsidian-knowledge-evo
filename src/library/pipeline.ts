@@ -21,8 +21,12 @@ import { pickMainAttachment } from './naming.js'
 
 /** 分块器版本：改动分块规则时必须 +1，否则旧索引不会重建。 */
 export const CHUNKER_VERSION = 1
+/** 与 `py/doc_extract.py` 的 `EXTRACTOR_VERSION` 保持一致；语义一变就 +1。 */
+export const EXTRACTOR_VERSION = 2
 /** 与 `py/chunk.py` 的 `--target-chars` 默认值保持一致。 */
 export const DEFAULT_CHUNK_CHARS = 900
+/** python 侧逐页进度行的标记（写在 stderr，不污染 stdout 的 JSON 结果）。 */
+export const PROGRESS_MARKER = '@@LIT_PROGRESS@@'
 const STDOUT_CAP = 8 * 1024 * 1024
 const STDERR_KEEP = 4000
 export const PY_DIR = fileURLToPath(new URL('../../py/', import.meta.url))
@@ -61,8 +65,38 @@ export async function sha1File(path) {
 }
 
 /**
+ * 从一段 stderr 文本里切出完整的进度行，返回尚未换行的尾部。
+ *
+ * 进度行形如 `@@LIT_PROGRESS@@{"kind":"page",...}`；坏行直接跳过，
+ * 不能让一条半截 JSON 把整次提取搞失败。
+ * @param {string} buffer 累积的未处理文本
+ * @param {(event:object)=>void} [onProgress]
+ * @returns {string} 需要留到下一次 data 事件的尾部
+ */
+export function parseProgressLines(buffer, onProgress) {
+  const text = String(buffer ?? '')
+  const lines = text.split('\n')
+  const rest = lines.pop() ?? ''
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith(PROGRESS_MARKER)) continue
+    try {
+      const event = JSON.parse(trimmed.slice(PROGRESS_MARKER.length))
+      if (event && typeof event === 'object' && !Array.isArray(event) && typeof onProgress === 'function') onProgress(event)
+    } catch {
+      // 半截/损坏的进度行：丢掉这一条，等下一行
+    }
+  }
+  return rest
+}
+
+/**
  * 跑一个输出 JSON 的 python 脚本并解析结果。
- * 脚本约定：progress 走 stderr，最终结果是一份 JSON 走 stdout。
+ * 脚本约定：progress 走 stderr（`@@LIT_PROGRESS@@` + 一行 JSON），最终结果是一份 JSON 走 stdout。
+ *
+ * `idleTimeoutMs` 是**停滞看门狗**：子进程这么长时间没有任何输出（stdout/stderr 都算）
+ * 就杀掉并报错。OCR 单页可能要几十秒，但不会几分钟一声不吭；没有看门狗时，
+ * 一次挂起的 Ollama 请求能让整条队列沉默几小时（现场就发生过）。
  */
 export function runJson(pythonExe, script, args, options = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -75,14 +109,31 @@ export function runJson(pythonExe, script, args, options = {}) {
     }
     let stdout = ''
     let stderr = ''
+    let lineBuffer = ''
     let settled = false
     let timer = null
+    let idleTimer = null
+    const idleMs = Number(options.idleTimeoutMs) > 0 ? Number(options.idleTimeoutMs) : 0
     const finish = (ok, value) => {
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
+      if (idleTimer) clearTimeout(idleTimer)
       if (ok) resolvePromise(value)
       else rejectPromise(value)
+    }
+    const touch = () => {
+      if (!idleMs) return
+      if (idleTimer) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        try {
+          child.kill()
+        } catch {
+          // 已经退出就算了
+        }
+        finish(false, new Error('python 停滞 ' + Math.round(idleMs / 1000) + ' 秒没有任何输出（'
+          + basename(String(script)) + '）：' + stderr.slice(-300)))
+      }, idleMs)
     }
     if (options.timeoutMs > 0) {
       timer = setTimeout(() => {
@@ -94,14 +145,18 @@ export function runJson(pythonExe, script, args, options = {}) {
         finish(false, new Error('python 超时（' + options.timeoutMs + 'ms）：' + basename(String(script))))
       }, options.timeoutMs)
     }
+    touch()
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', chunk => {
       if (stdout.length < STDOUT_CAP) stdout += chunk
+      touch()
     })
     child.stderr.on('data', chunk => {
       stderr = (stderr + chunk).slice(-STDERR_KEEP)
+      lineBuffer = parseProgressLines(lineBuffer + chunk, options.onProgress)
       if (typeof options.onStderr === 'function') options.onStderr(chunk)
+      touch()
     })
     child.on('error', error => finish(false, error))
     child.on('close', code => {
@@ -342,6 +397,42 @@ export function discoverStorageDocs(storageDir) {
 }
 
 /**
+ * 从 embed.py 的 stderr 里取"向量化到第几块"。
+ * 行形如 `[embed] 320/1355 (24%) 4.1 块/秒`，一次 data 可能带多行，取最后一行。
+ * @param {string} text
+ * @returns {{done:number,total:number}|null}
+ */
+export function parseEmbedProgress(text) {
+  const pattern = /\[embed\]\s+(\d+)\/(\d+)/g
+  const source = String(text ?? '')
+  let last = null
+  let match
+  while ((match = pattern.exec(source)) !== null) last = match
+  if (!last) return null
+  const done = Number(last[1])
+  const total = Number(last[2])
+  if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) return null
+  return { done, total }
+}
+
+/**
+ * 页面提取缓存是否可以复用。
+ *
+ * 只比 PDF 指纹和 OCR 模式还不够：提取语义变了（例如 `needsOcr` 从"文本稀疏页"
+ * 改成"这一遍之后仍缺文本的页"）时，旧 meta 里的 needsOcr 会让一篇已经补完 OCR
+ * 的书永远被反复选中、反复重嵌。所以提取器版本也要一致。
+ * @param {object|null} meta `pages/<docId>.meta.json` 的内容
+ * @param {{pdfSha1?:string, ocrMode?:string}} wanted
+ */
+export function canReuseExtract(meta, wanted = {}) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false
+  if (Number(meta.extractor) !== EXTRACTOR_VERSION) return false
+  if (String(meta.pdfSha1 ?? '') !== String(wanted.pdfSha1 ?? '')) return false
+  if (String(meta.ocrMode ?? '') !== String(wanted.ocrMode ?? '')) return false
+  return true
+}
+
+/**
  * 单篇文献走完整条流水线。
  * @returns {Promise<object>} 写进 docs.jsonl 的条目
  */
@@ -358,18 +449,19 @@ export async function indexDocument(input) {
   const pagesFile = join(runtime.pages, doc.docId + '.jsonl')
   const metaFile = pageMetaPath(runtime, doc.docId)
   const cachedMeta = readJsonSafe(metaFile)
-  // OCR 关闭时跑出来的页面文件不能复用：那些页当时是空的。提取模式写进缓存元数据，
-  // 换 OCR 配置重跑就会自然重做，而不是把空页当成"已完成"。
+  // OCR 关闭时跑出来的页面文件不能复用：那些页当时是空的。提取模式与提取器版本
+  // 一起写进缓存元数据，换 OCR 配置或改提取语义都会自然重做。
   const ocrMode = settings.ocrEnabled === false ? 'off' : String(settings.ocrModel || 'default')
-  const reusable = !force && cachedMeta && cachedMeta.pdfSha1 === stamp.pdfSha1
-    && (cachedMeta.ocrMode ?? '') === ocrMode && existsSync(pagesFile)
+  const reusable = !force && existsSync(pagesFile)
+    && canReuseExtract(cachedMeta, { pdfSha1: stamp.pdfSha1, ocrMode })
 
   let extract
   if (reusable) {
     extract = cachedMeta
-    report('extract:reuse', { pages: cachedMeta.pages })
+    report('extract:reuse', { pages: cachedMeta.pages, needsOcr: cachedMeta.needsOcr ?? 0 })
   } else {
     report('extract')
+    const pageTimeoutSeconds = Math.max(0, Math.round(Number(settings.ocrTimeoutMs ?? 0) / 1000))
     extract = await runJson(pythonExe, scriptPath('doc_extract.py'), [
       '--pdf', doc.pdfPath,
       '--doc-id', doc.docId,
@@ -378,14 +470,25 @@ export async function indexDocument(input) {
       '--ocr-model', settings.ocrModel,
       '--host', settings.ollamaBaseUrl,
       '--dpi', String(settings.ocrDpi ?? 150),
+      '--timeout', String(pageTimeoutSeconds),
       ...(settings.ocrEnabled === false ? ['--no-ocr'] : []),
     ], {
-      timeoutMs: Number(settings.ocrTimeoutMs) > 0 ? Number(settings.ocrTimeoutMs) : 0,
-      onStderr: line => {
-        if (typeof settings.onStderr === 'function') settings.onStderr(line)
+      // 整篇不设硬性总超时（一本扫描书可能要跑很久），只靠"多久没输出"判定卡死。
+      timeoutMs: 0,
+      idleTimeoutMs: Number(settings.ocrStallTimeoutMs) > 0 ? Number(settings.ocrStallTimeoutMs) : 0,
+      onProgress: event => {
+        if (!event || typeof event !== 'object') return
+        const phase = event.kind === 'doc' ? 'extract:doc' : event.kind === 'page' ? 'extract:page' : 'extract:progress'
+        const { kind, ...rest } = event
+        report(phase, rest)
       },
     })
-    writeFileSync(metaFile, JSON.stringify({ ...extract, pdfSha1: stamp.pdfSha1, ocrMode }, null, 2), 'utf8')
+    writeFileSync(metaFile, JSON.stringify({
+      ...extract,
+      extractor: extract.extractor ?? EXTRACTOR_VERSION,
+      pdfSha1: stamp.pdfSha1,
+      ocrMode,
+    }, null, 2), 'utf8')
   }
 
   report('chunk')
@@ -395,7 +498,7 @@ export async function indexDocument(input) {
     '--doc-id', doc.docId,
     '--out', chunksFile,
     '--target-chars', String(Number(settings.chunkChars) || DEFAULT_CHUNK_CHARS),
-  ], { timeoutMs: 30 * 60 * 1000 })
+  ], { timeoutMs: 30 * 60 * 1000, idleTimeoutMs: 10 * 60 * 1000 })
 
   report('embed', { chunks: chunked.chunks })
   const embedded = await runJson(pythonExe, scriptPath('embed.py'), [
@@ -405,7 +508,16 @@ export async function indexDocument(input) {
     '--host', settings.ollamaBaseUrl,
     '--batch', String(Number(settings.embedBatch) || 8),
     '--replace-doc', doc.docId,
-  ], { timeoutMs: 6 * 60 * 60 * 1000 })
+  ], {
+    timeoutMs: 6 * 60 * 60 * 1000,
+    idleTimeoutMs: 15 * 60 * 1000,
+    // embed.py 每批往 stderr 打一行 `[embed] 320/1355 (24%) 4.1 块/秒`：
+    // 嵌入阶段动辄十几分钟，面板要能显示"向量化到第几块"而不是一直停在分块。
+    onStderr: text => {
+      const chunk = parseEmbedProgress(text)
+      if (chunk) report('embed:chunk', { chunksDone: chunk.done, chunksTotal: chunk.total })
+    },
+  })
 
   return {
     docId: doc.docId,
@@ -425,6 +537,9 @@ export async function indexDocument(input) {
     // 无文本层的页数：与 ocrPages 分开记，因为 `--no-ocr` 那一遍也要留下这个数，
     // 否则事后无法判断哪些文献还欠 OCR。
     needsOcr: extract.needsOcr ?? 0,
+    ocrFailed: extract.ocrFailed ?? 0,
+    ocrSkipped: extract.ocrSkipped ?? 0,
+    extractor: extract.extractor ?? EXTRACTOR_VERSION,
     chunker: CHUNKER_VERSION,
     chunks: chunked.chunks ?? 0,
     chars: chunked.chars ?? 0,
@@ -436,18 +551,48 @@ export async function indexDocument(input) {
 }
 
 /**
+ * 建索引的处理顺序：待 OCR 页数少的先做。
+ *
+ * 这不是为了"快"，而是为了让面板尽早看到完成数增长：现场排在最前面的是一本
+ * 1183 页的书，一旦它总是重跑，后面 31 篇（含 966 页扫描书）永远轮不到。
+ * 页数相同按 docId 保证顺序稳定。
+ */
+export function orderDocsForIndex(docs, previous, settings = {}) {
+  const list = Array.isArray(docs) ? docs.slice() : []
+  const pendingOf = doc => {
+    if (settings.ocrEnabled === false) return 0
+    return Math.max(0, Number(previous?.get?.(doc.docId)?.needsOcr) || 0)
+  }
+  return list.sort((a, b) => {
+    const pendingA = pendingOf(a)
+    const pendingB = pendingOf(b)
+    // 有待办的排前面（页数少的先做），已经索引好的排后面；
+    // 否则 limit 截断会先选中那批本来就会秒跳过的文献。
+    const groupA = pendingA > 0 ? 0 : 1
+    const groupB = pendingB > 0 ? 0 : 1
+    if (groupA !== groupB) return groupA - groupB
+    if (pendingA !== pendingB) return pendingA - pendingB
+    return String(a.docId).localeCompare(String(b.docId))
+  })
+}
+
+/**
  * 全量/增量建索引。逐篇串行（OCR 与嵌入本来就吃满 CPU，并发只会互相抢）。
  * @returns {Promise<{total:number, processed:number, skipped:number, failed:number, chunks:number, errors:Array, seconds:number}>}
  */
 export async function buildIndex(input) {
-  const { docs, settings, runtime, baseDir, pythonExe, onProgress, shouldStop, force = false } = input
+  const { docs, settings, runtime, baseDir, pythonExe, onProgress, shouldStop, force = false, limit = 0 } = input
   const started = Date.now()
   const previous = new Map(readDocs(baseDir).map(item => [item.docId, item]))
-  const summary = { total: docs.length, processed: 0, skipped: 0, failed: 0, chunks: 0, pages: 0, ocrPages: 0, errors: [], seconds: 0 }
+  // 先排序再截断：limit 的语义是"本轮最多处理几篇"，应当落在待办优先顺序上，
+  // 而不是按目录顺序取前几篇（那会总是选中已经索引过、本轮直接跳过的文献）。
+  const ordered = orderDocsForIndex(docs, previous, settings)
+  const selected = Number(limit) > 0 ? ordered.slice(0, Number(limit)) : ordered
+  const summary = { total: selected.length, processed: 0, skipped: 0, failed: 0, chunks: 0, pages: 0, ocrPages: 0, errors: [], seconds: 0 }
   const seen = new Set()
 
-  for (let index = 0; index < docs.length; index += 1) {
-    const doc = docs[index]
+  for (let index = 0; index < selected.length; index += 1) {
+    const doc = selected[index]
     if (typeof shouldStop === 'function' && shouldStop()) {
       summary.stopped = true
       break
@@ -471,12 +616,27 @@ export async function buildIndex(input) {
     if (!force && !pendingOcr && before && expected && before.fingerprint === expected
       && before.pdfSize === info.size && before.pdfMtimeMs === info.mtimeMs) {
       summary.skipped += 1
-      if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'skip', index: index + 1, total: docs.length })
+      if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'skip', index: index + 1, total: selected.length })
       continue
     }
     try {
-      if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'start', index: index + 1, total: docs.length, title: doc.title })
-      const record = await indexDocument({ doc, settings, runtime, baseDir, pythonExe, force, previous: before, onProgress })
+      if (typeof onProgress === 'function') {
+        onProgress({ docId: doc.docId, phase: 'start', index: index + 1, total: selected.length, title: doc.title, author: doc.author, year: doc.year })
+      }
+      const record = await indexDocument({
+        doc,
+        settings,
+        runtime,
+        baseDir,
+        pythonExe,
+        force,
+        previous: before,
+        // 把"第几篇/共几篇/标题"附到每个进度事件上，面板才能显示当前文献。
+        onProgress: event => {
+          if (typeof onProgress !== 'function') return
+          onProgress({ ...event, index: index + 1, total: selected.length, title: doc.title, author: doc.author, year: doc.year })
+        },
+      })
       upsertDocs(baseDir, [record])
       previous.set(record.docId, record)
       seen.add(record.docId)
@@ -487,7 +647,7 @@ export async function buildIndex(input) {
     } catch (error) {
       summary.failed += 1
       summary.errors.push({ docId: doc.docId, error: String(error?.message || error) })
-      if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'error', error: String(error?.message || error) })
+      if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'error', index: index + 1, total: selected.length, title: doc.title, error: String(error?.message || error) })
     }
     summary.seconds = Math.round((Date.now() - started) / 1000)
   }

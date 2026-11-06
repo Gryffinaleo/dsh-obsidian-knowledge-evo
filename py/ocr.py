@@ -76,7 +76,8 @@ def ocr_page(host: str, model: str, png: bytes, prompt: str, num_ctx: int, timeo
         headers={"Content-Type": "application/json"},
     )
     started = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    # timeout<=0 表示"单页不设限"，交给宿主侧的停滞看门狗决定何时放弃。
+    with urllib.request.urlopen(req, timeout=timeout if timeout and timeout > 0 else None) as resp:
         payload = json.loads(resp.read())
     elapsed = time.time() - started
     text = clean((payload.get("message") or {}).get("content") or "")

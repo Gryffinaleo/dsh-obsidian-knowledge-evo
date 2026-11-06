@@ -55,7 +55,23 @@ ctx.inject(['connection'], c => {
     "lastEventAt": "2026-11-05T02:11:00.000Z",
     "lastSyncAt": "2026-11-05T02:10:00.000Z"
   },
-  "busy": "正在建索引：<docId>" | null, // 当前任务的人话描述，空闲为 null
+  "busy": "index" | "sync" | null,      // 进程内任务槽：建索引 / 同步镜像 / 空闲
+  "progress": {                          // 当前/上次运行进度；没有 progress.json 时为 null
+    "state": "running",                  // running | stale（写着 running 但 2 分钟没更新）| idle
+    "action": "index",
+    "docId": "KCFYG7KU",                 // 当前 Zotero 附件 key
+    "title": "无线电电子学计量",
+    "docIndex": 2,                       // 本次队列里的第几篇
+    "docTotal": 32,
+    "phase": "extract:page",             // start|fingerprint|extract|extract:doc|extract:page|extract:reuse|chunk|embed|skip|done|error
+    "pages": { "done": 55, "total": 972, "ocrDone": 40, "ocrTotal": 966 },
+    "chunks": { "done": 320, "total": 1355 },
+    "lastPage": { "no": 55, "ocr": true, "cached": false, "seconds": 36.2 },
+    "lastOcrSeconds": 36.2,             // 最近一次真实 OCR 的页耗时（文本页为 0，不覆盖它）
+    "startedAt": "2026-11-05T04:40:00.000Z",
+    "updatedAt": "2026-11-05T04:40:11.000Z",
+    "message": "完成：处理 1 篇，失败 0 篇"
+  },
   "index": {                           // 当前活动索引（无索引时各字段为 0 / null）
     "name": "bge-m3-latest-1024",
     "count": 36239,                    // 向量块数
@@ -67,12 +83,14 @@ ctx.inject(['connection'], c => {
     "updatedAt": "2026-11-05T01:54:00.000Z"
   },
   "ocr": {
-    "pendingPages": 5111,             // docs.jsonl 里 needsOcr 之和
-    "donePages": 32,                  // ocrCache 页数（页级缓存命中数）
-    "pendingDocs": 32,                // needsOcr > 0 的文献数
-    "secPerPage": 51.6,               // 实测速率，未知为 null
-    "etaHours": 73.2,                 // pendingPages * secPerPage / 3600，未知为 null
-    "running": true                   // 是否检测到 OCR 在建（有 python 子进程或 busy 含"索引"）
+    "pendingPages": 5089,             // docs.jsonl 里 needsOcr 之和（OCR 完成的页不再计入）
+    "donePages": 54,                  // ocr-cache 下真正拿到文本的页数（空文件不算）
+    "pendingDocs": 31,                // needsOcr > 0 的文献数
+    "failedPages": 0,                 // 上一轮 OCR 失败、下一轮会重试的页数
+    "givenUpPages": 0,                // 连续 3 次失败后放弃的页数
+    "secPerPage": 36.2,               // 实测速率；趋势样本不足时回退到最近一页耗时
+    "etaHours": 51.1,                 // pendingPages * secPerPage / 3600
+    "running": true                   // 任务槽占着 index，或 progress 在 2 分钟内更新过
   },
   "trend": [                          // 时间正序，最多 180 个采样点
     { "t": 1762300000000, "docs": 366, "chunks": 36239, "ocrPages": 32, "pendingPages": 5143 }
@@ -84,6 +102,15 @@ ctx.inject(['connection'], c => {
 
 趋势数据由 host 采样写入 `.dsh/runtime/library/metrics.jsonl`（每行一个 JSON，追加），
 采样节流：距上次采样 ≥ 60 秒才写；保留最近 2000 行（超出时重写文件）。每次 `state` 调用都触发一次采样判断。
+
+## 进度与日志
+
+- 运行进度写在 `.dsh/runtime/library/progress.json`（原子写、节流 1 秒）；`Snapshot.progress` 直接读它。
+- 逐页日志写在 `.dsh/runtime/library/logs/ocr-YYYY-MM-DD.log`，格式
+  `[HH:MM:SS] <docId> <标题> (i/N) 第 p/P 页 OCR 36.2s · 本篇 OCR 40/966`；
+  插件与 `scripts/build-index.mjs` 都写这一份。
+- 建索引有跨进程锁 `.dsh/runtime/library/index.lock`（pid/host/startedAt）：插件面板与命令行
+  只有一个能跑，另一个会得到"已有任务在跑（pid …）"。pid 已退出或锁龄超过 6 小时视为过期。
 
 ## Settings
 
@@ -98,13 +125,17 @@ ctx.inject(['connection'], c => {
   "layoutModelPath": "",
   "ocrDpi": 150,
   "ocrEnabled": true,
+  "ocrTimeoutMs": 600000,
+  "ocrStallTimeoutMs": 300000,
   "chunkChars": 900,
   "embedBatch": 8,
   "debounceMs": 5000,
-  "autoSyncOnStart": true,
-  "ocrTimeoutMs": 600000
+  "autoSyncOnStart": true
 }
 ```
+
+`ocrTimeoutMs` 是**单页** OCR 超时（0 = 单页不设限）；`ocrStallTimeoutMs` 是停滞看门狗：
+python 子进程这么久没有任何输出就杀掉本次运行、继续下一篇。
 
 `settings` 路由保存到 `.dsh/runtime/library/settings-ui.json`（只存被改过的键）。
 `resolveLibrarySettings` 的优先级：`platformConfig` 里显式给的值 > `settings-ui.json` > `DSH_KNOWLEDGE_VAULT` 等环境变量 > 自动发现 > 默认值。

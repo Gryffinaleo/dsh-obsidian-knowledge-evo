@@ -55,6 +55,29 @@
           'ocr.notRunning': 'OCR 未在运行 —— 点『立即建索引（补 OCR）』拉起',
           'ocr.live': '最近推进 {time} · 约 {rate} 页/小时',
           'ocr.liveUnknown': '最近推进 {time} · 速率未知',
+          'progress.title': '当前文献',
+          'progress.now': '正在处理',
+          'progress.last': '上次停在',
+          'progress.stale': '上次运行被中断',
+          'progress.none': '还没有运行过索引',
+          'progress.queue': '第 {i}/{n} 篇',
+          'progress.page': '第 {p}/{n} 页',
+          'progress.ocrDone': '本篇 OCR {done}/{total}',
+          'progress.embedChunks': '向量化 {done}/{total} 块',
+          'progress.cached': '缓存命中',
+          'progress.failed': '本篇 OCR 失败 {n} 页，下一轮重试',
+          'progress.pageSeconds': '{s}s/页',
+          'phase.start': '开始',
+          'phase.fingerprint': '计算指纹',
+          'phase.extract': '扫描页面',
+          'phase.extract:doc': '扫描页面',
+          'phase.extract:page': 'OCR 逐页',
+          'phase.extract:reuse': '复用页面缓存',
+          'phase.chunk': '分块',
+          'phase.embed': '向量化',
+          'phase.skip': '跳过（无变化）',
+          'phase.done': '已完成',
+          'phase.error': '出错',
           'unit.perPage': '秒/页',
           'unit.day': '天',
           'unit.hour': '小时',
@@ -158,6 +181,29 @@
           'ocr.notRunning': 'OCR is not running — click "Index now (catch up OCR)" to start it',
           'ocr.live': 'Last progress {time} · about {rate} pages/hour',
           'ocr.liveUnknown': 'Last progress {time} · rate unknown',
+          'progress.title': 'Current document',
+          'progress.now': 'Scanning',
+          'progress.last': 'Stopped at',
+          'progress.stale': 'Last run was interrupted',
+          'progress.none': 'No index run yet',
+          'progress.queue': 'document {i}/{n}',
+          'progress.page': 'page {p}/{n}',
+          'progress.ocrDone': 'OCR this document {done}/{total}',
+          'progress.embedChunks': 'embedding chunk {done}/{total}',
+          'progress.cached': 'cache hit',
+          'progress.failed': '{n} page(s) failed OCR, retried next pass',
+          'progress.pageSeconds': '{s}s/page',
+          'phase.start': 'starting',
+          'phase.fingerprint': 'fingerprinting',
+          'phase.extract': 'scanning pages',
+          'phase.extract:doc': 'scanning pages',
+          'phase.extract:page': 'OCR page by page',
+          'phase.extract:reuse': 'reusing page cache',
+          'phase.chunk': 'chunking',
+          'phase.embed': 'embedding',
+          'phase.skip': 'skipped (unchanged)',
+          'phase.done': 'done',
+          'phase.error': 'error',
           'unit.perPage': 's/page',
           'unit.day': 'd',
           'unit.hour': 'h',
@@ -283,6 +329,8 @@
         '.oke-hint{color:var(--dsw-alias-label-secondary);font-size:11px;overflow-wrap:anywhere;word-break:break-all}',
         '.oke-warn{border:1px solid var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 10%,transparent);color:var(--dsw-alias-state-warn-primary);border-radius:6px;padding:4px 7px;font-size:11px}',
         '.oke-ocr-live{color:var(--dsw-alias-state-success-primary);font-size:11px;font-variant-numeric:tabular-nums}',
+        '.oke-progress-doc{font-size:12px;font-weight:600;word-break:break-word;color:var(--dsw-alias-label-primary)}',
+        '.oke-progress-note{font-size:11px;color:var(--dsw-alias-label-secondary);word-break:break-word}',
         '.oke-result-ok{color:var(--dsw-alias-state-success-primary)}',
         '.oke-result-failed{color:var(--dsw-alias-state-error-primary)}',
         '.oke-result-text{font-size:11px;overflow-wrap:anywhere}',
@@ -566,6 +614,7 @@
         if (state.paused === true) return 'paused'
         if (snapshot.busy) return 'running'
         if (snapshot.ocr && snapshot.ocr.running === true) return 'running'
+        if (snapshot.progress && snapshot.progress.state === 'running') return 'running'
         return 'idle'
       }
 
@@ -713,7 +762,62 @@
           ? h('div', { className: 'oke-muted' }, t('busy', { msg: busyText }))
           : null
 
-        // 到底在不在跑 OCR：running 来自 host 对"最近 15 分钟 ocrPages 是否增长"的判定。
+        // 当前文献：host 把逐页进度写到 progress.json，面板据此显示"扫到哪一篇、第几页"。
+        var prog = snap.progress && typeof snap.progress === 'object' ? snap.progress : null
+        var progressSection = null
+        if (prog && prog.docId) {
+          var ppages = prog.pages && typeof prog.pages === 'object' ? prog.pages : {}
+          var pageTotal = num(ppages.total)
+          var pageDone = num(ppages.done)
+          var pagePct = pageTotal > 0 ? Math.round((pageDone / pageTotal) * 100) : 0
+          var progTitle = String(prog.title || prog.docId)
+          var progState = prog.state === 'running' ? t('progress.now')
+            : (prog.state === 'stale' ? t('progress.stale') : t('progress.last'))
+          var queueText = num(prog.docTotal) > 0
+            ? fill(t('progress.queue'), { i: fmtNum(prog.docIndex), n: fmtNum(prog.docTotal) })
+            : ''
+          var phaseText = prog.phase ? t('phase.' + prog.phase) : ''
+          var pageText = pageTotal > 0
+            ? fill(t('progress.page'), { p: fmtNum(pageDone), n: fmtNum(pageTotal) })
+            : ''
+          var ocrText = num(ppages.ocrTotal) > 0
+            ? fill(t('progress.ocrDone'), { done: fmtNum(ppages.ocrDone), total: fmtNum(ppages.ocrTotal) })
+            : ''
+          var lastPage = prog.lastPage && num(prog.lastPage.no) > 0
+            ? ['#' + fmtNum(prog.lastPage.no),
+              prog.lastPage.ocr ? 'OCR' : '',
+              prog.lastPage.cached ? t('progress.cached') : '',
+              num(prog.lastPage.seconds) > 0 ? fill(t('progress.pageSeconds'), { s: prog.lastPage.seconds }) : ''
+            ].filter(Boolean).join(' · ')
+            : ''
+          var failText = num(ocr.failedPages) > 0 ? fill(t('progress.failed'), { n: fmtNum(ocr.failedPages) }) : ''
+          var pchunks = prog.chunks && typeof prog.chunks === 'object' ? prog.chunks : {}
+          var chunkText = num(pchunks.total) > 0
+            ? fill(t('progress.embedChunks'), { done: fmtNum(pchunks.done), total: fmtNum(pchunks.total) })
+            : ''
+          progressSection = h('section', { className: 'oke-section' },
+            h('h3', { className: 'oke-section-title' },
+              h('span', null, t('progress.title')),
+              h('b', null, progState)
+            ),
+            h('div', { className: 'oke-progress-doc', title: progTitle }, progTitle + '（' + prog.docId + '）'),
+            h('div', { className: 'oke-progress-note' }, [queueText, phaseText].filter(Boolean).join(' · ')),
+            pageTotal > 0
+              ? h('div', { className: 'oke-bar' },
+                h('div', { className: 'oke-bar-fill', style: { width: pagePct + '%' } }))
+              : null,
+            h('div', { className: 'oke-bar-meta' },
+              h('span', null, pageText),
+              h('span', null, ocrText)
+            ),
+            chunkText ? h('div', { className: 'oke-hint' }, chunkText) : null,
+            lastPage ? h('div', { className: 'oke-hint' }, lastPage) : null,
+            failText ? h('div', { className: 'oke-warn' }, failText) : null,
+            prog.message ? h('div', { className: 'oke-progress-note' }, prog.message) : null
+          )
+        }
+
+        // 到底在不在跑 OCR：host 以"任务槽占着 index，或进度两分钟内更新过"判定。
         var ocrNote = null
         if (ocr.running === true) {
           var lastAdvance = fmtRelative(ocr.lastAdvanceAt, t)
@@ -827,7 +931,7 @@
         }
 
         return h('div', { className: 'oke-stack' },
-          kpis, busy, ocrSection, trendSection, actionSection, recentSection, diagSection)
+          kpis, busy, progressSection, ocrSection, trendSection, actionSection, recentSection, diagSection)
       }
 
       function InfoRow(props) {

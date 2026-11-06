@@ -22,7 +22,11 @@ export const LIBRARY_DEFAULTS = Object.freeze({
   layoutModelPath: '',
   ocrDpi: 150,
   ocrEnabled: true,
-  ocrTimeoutMs: 0,
+  // 单页 OCR 超时：一页几十秒是常态，10 分钟还没回包就判这一页失败、下一轮再试。
+  // 0 表示单页不设限（只靠 ocrStallTimeoutMs 的停滞看门狗兜底）。
+  ocrTimeoutMs: 600000,
+  // 停滞看门狗：python 子进程这么久没有任何输出就杀掉，队列继续下一篇。
+  ocrStallTimeoutMs: 300000,
   chunkChars: 900,
   embedBatch: 8,
   debounceMs: 5000,
@@ -266,6 +270,7 @@ function resolveLocalSettings(raw, env, withOverride) {
     ocrDpi: pickInteger([local.ocrDpi, override.ocrDpi], LIBRARY_DEFAULTS.ocrDpi, 72, 400),
     ocrEnabled: pickBoolean([local.ocrEnabled, override.ocrEnabled], LIBRARY_DEFAULTS.ocrEnabled),
     ocrTimeoutMs: pickInteger([local.ocrTimeoutMs, override.ocrTimeoutMs], LIBRARY_DEFAULTS.ocrTimeoutMs, 0, 86400000),
+    ocrStallTimeoutMs: pickInteger([local.ocrStallTimeoutMs, override.ocrStallTimeoutMs], LIBRARY_DEFAULTS.ocrStallTimeoutMs, 0, 86400000),
     chunkChars: pickInteger([local.chunkChars, override.chunkChars], LIBRARY_DEFAULTS.chunkChars, 300, 4000),
     embedBatch: pickInteger([local.embedBatch, override.embedBatch], LIBRARY_DEFAULTS.embedBatch, 1, 64),
     debounceMs: pickInteger([local.debounceMs, override.debounceMs], LIBRARY_DEFAULTS.debounceMs, 500, 600000),
@@ -302,6 +307,7 @@ export const Config = settingsConfig(
       ocrDpi: resolved.ocrDpi,
       ocrEnabled: resolved.ocrEnabled,
       ocrTimeoutMs: resolved.ocrTimeoutMs,
+      ocrStallTimeoutMs: resolved.ocrStallTimeoutMs,
       chunkChars: resolved.chunkChars,
       embedBatch: resolved.embedBatch,
       debounceMs: resolved.debounceMs,
@@ -318,7 +324,8 @@ export const Config = settingsConfig(
     layoutModelPath: editable('string', 'DocLayout-YOLO 版面检测权重（.pt）路径。留空则用 ~/.cache/doclayout/ 下的默认权重。'),
     ocrDpi: editable('number', 'OCR 时页面渲染的 DPI，72～400，默认 150。越低越快，越低也越容易丢小字号。'),
     ocrEnabled: editable('boolean', '是否为无文本层的页启用本地 OCR。关闭时只索引文本层，缺文本的页会在 docs.jsonl 里留下 needsOcr 计数，之后可只补这部分。'),
-    ocrTimeoutMs: editable('number', '单篇文献 OCR 的超时毫秒数，0 表示不限制。'),
+    ocrTimeoutMs: editable('number', '单页 OCR 的超时毫秒数，默认 600000（10 分钟）。0 表示单页不设限；卡死由 ocrStallTimeoutMs 的停滞看门狗兜底。'),
+    ocrStallTimeoutMs: editable('number', '停滞看门狗毫秒数，默认 300000（5 分钟）：OCR 子进程这么久没有任何输出就杀掉本次运行、继续下一篇，而不是让整条队列沉默。'),
     chunkChars: editable('number', '分块目标字符数，300～4000，默认 900。改动后需要重建索引。'),
     embedBatch: editable('number', '嵌入请求的批量大小，默认 8。机器快、显存够可以调大。'),
     debounceMs: editable('number', 'Zotero 库文件变动后的防抖毫秒数，默认 5000。拖一次新文献通常只算一次变更。'),

@@ -226,3 +226,51 @@ test('补 OCR 那一遍不会把 needsOcr>0 的文献当成已索引跳过', asy
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('limit 在"待办优先"排序之后截断，不会先按目录顺序切到已索引文献', async () => {
+  const dir = tempDir('limit')
+  const baseDir = join(dir, 'index')
+  try {
+    mkdirSync(baseDir, { recursive: true })
+    const make = key => {
+      const file = join(dir, key + '.pdf')
+      writeFileSync(file, key, 'utf8')
+      return file
+    }
+    const a = make('A')
+    const b = make('B')
+    const c = make('C')
+    const infoOf = file => statSync(file)
+    writeDocs(baseDir, [
+      {
+        docId: 'A', pdfPath: a, pdfSha1: 'sha-a', pdfSize: infoOf(a).size, pdfMtimeMs: infoOf(a).mtimeMs,
+        chunker: CHUNKER_VERSION, needsOcr: 0,
+        fingerprint: indexFingerprint({ pdfSha1: 'sha-a', chunker: CHUNKER_VERSION, model: 'bge-m3:latest' }),
+      },
+      {
+        docId: 'B', pdfPath: b, pdfSha1: 'sha-b', pdfSize: infoOf(b).size, pdfMtimeMs: infoOf(b).mtimeMs,
+        chunker: CHUNKER_VERSION, needsOcr: 5,
+        fingerprint: indexFingerprint({ pdfSha1: 'sha-b', chunker: CHUNKER_VERSION, model: 'bge-m3:latest' }),
+      },
+      {
+        docId: 'C', pdfPath: c, pdfSha1: 'sha-c', pdfSize: infoOf(c).size, pdfMtimeMs: infoOf(c).mtimeMs,
+        chunker: CHUNKER_VERSION, needsOcr: 2,
+        fingerprint: indexFingerprint({ pdfSha1: 'sha-c', chunker: CHUNKER_VERSION, model: 'bge-m3:latest' }),
+      },
+    ])
+    const docs = [
+      { docId: 'A', pdfPath: a, title: 'a' },
+      { docId: 'B', pdfPath: b, title: 'b' },
+      { docId: 'C', pdfPath: c, title: 'c' },
+    ]
+    const settings = { embedModel: 'bge-m3:latest', ocrEnabled: true, pythonExe: join(dir, 'no-python') }
+    // 待办少（C=2 页）先处理，其次 B=5 页；A 没有待办，不在前两篇里。
+    const result = await buildIndex({ docs, settings, runtime: {}, baseDir, pythonExe: settings.pythonExe, limit: 2 })
+    assert.equal(result.total, 2)
+    assert.equal(result.skipped, 0)
+    assert.equal(result.failed, 2)
+    assert.deepEqual(result.errors.map(item => item.docId).sort(), ['B', 'C'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

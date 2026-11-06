@@ -10,16 +10,21 @@
  *
  * @module dsh-obsidian-knowledge-evo/library/ui
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { activeIndex, listIndexes, readDocs } from './index-store.js'
+import { describeLock, isLockStale, readLock } from './lock.js'
+import { countOcrCachePages, ocrSummary } from './ocr-stats.js'
 import { listModels } from './pipeline.js'
+import { readProgress } from './progress.js'
 import { LIBRARY_DEFAULTS, readSettingsOverride, resolveLibrarySettings, writeSettingsOverride } from './settings.js'
 import { describeState, updateState } from './state.js'
 import { MISSING_SERVICE_HINT, createZoteroReader } from './zotero.js'
 
 // 覆盖文件的读写住在 settings.ts（解析设置时同一处消费），这里按契约再导出一次。
 export { readSettingsOverride, writeSettingsOverride }
+// OCR 页数口径统一住在 ocr-stats.ts；这里再导出，兼容旧调用方。
+export { countOcrCachePages, ocrSummary }
 
 /** 路由前缀：client 用相对路径 `api/obsidian-knowledge-evo/...` 调用。 */
 export const ROUTE_PREFIX = '/api/obsidian-knowledge-evo'
@@ -207,19 +212,6 @@ export function sampleMetrics(libraryDir, sample) {
     return rows
   }
   return trimmed
-}
-
-/** 已完成的 OCR 页数：`<libraryDir>/ocr-cache` 下的 `*.md` 数量（页级缓存命中）。 */
-export function countOcrCachePages(libraryDir) {
-  const dir = join(String(libraryDir ?? ''), 'ocr-cache')
-  if (!existsSync(dir)) return 0
-  try {
-    return readdirSync(dir, { withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.md'))
-      .length
-  } catch {
-    return 0
-  }
 }
 
 /**
@@ -431,6 +423,53 @@ function indexView(controller) {
   }
 }
 
+/** 进度"还新鲜"的窗口：超过这么久没有更新就当成上次运行留下的痕迹。 */
+export const PROGRESS_STALE_MS = 2 * 60 * 1000
+
+/**
+ * 读并收敛进度对象。`state` 只有三种：
+ *  - running：还新鲜，正在跑；
+ *  - stale：写着 running 但很久没更新（进程被杀/重启），要敢说"上次中断"；
+ *  - idle：正常结束。
+ */
+export function progressSnapshot(controller, libraryDir, now = Date.now()) {
+  const raw = typeof controller?.progress === 'function' ? controller.progress() : readProgress(libraryDir)
+  if (!isPlainObject(raw)) return null
+  const updated = Date.parse(String(raw.updatedAt ?? ''))
+  const fresh = Number.isFinite(updated) && now - updated <= PROGRESS_STALE_MS
+  let state = raw.state === 'running' ? 'running' : 'idle'
+  if (state === 'running' && !fresh && controller?.busy !== 'index') state = 'stale'
+  const pages = isPlainObject(raw.pages) ? raw.pages : {}
+  const chunks = isPlainObject(raw.chunks) ? raw.chunks : {}
+  const lastPage = isPlainObject(raw.lastPage) ? raw.lastPage : null
+  return {
+    state,
+    action: raw.action ? String(raw.action) : null,
+    docId: raw.docId ? String(raw.docId) : null,
+    title: raw.title ? String(raw.title) : '',
+    docIndex: toCount(raw.docIndex),
+    docTotal: toCount(raw.docTotal),
+    phase: raw.phase ? String(raw.phase) : '',
+    pages: {
+      total: toCount(pages.total),
+      done: toCount(pages.done),
+      ocrDone: toCount(pages.ocrDone),
+      ocrTotal: toCount(pages.ocrTotal),
+    },
+    chunks: {
+      done: toCount(chunks.done),
+      total: toCount(chunks.total),
+    },
+    lastPage: lastPage
+      ? { no: toCount(lastPage.no), ocr: lastPage.ocr === true, cached: lastPage.cached === true, seconds: Number(lastPage.seconds) || 0 }
+      : null,
+    lastOcrSeconds: Number(raw.lastOcrSeconds) || 0,
+    startedAt: raw.startedAt ?? null,
+    updatedAt: raw.updatedAt ?? null,
+    message: raw.message ? String(raw.message) : '',
+  }
+}
+
 /**
  * 按契约组装 Snapshot。导出出来便于单测：临时目录伪造 docs.jsonl / ocr-cache / metrics.jsonl，
  * 断言各字段与数值，不依赖真实用户目录。
@@ -447,20 +486,32 @@ export async function buildSnapshot(controller, options = {}) {
   const busy = typeof rawBusy === 'string' ? rawBusy : null
 
   const { index, docs } = indexView(controller)
-  const pendingPages = docs.reduce((sum, doc) => sum + toCount(doc?.needsOcr), 0)
-  const pendingDocs = docs.filter(doc => toCount(doc?.needsOcr) > 0).length
-  const donePages = countOcrCachePages(libraryDir)
+  const stats = ocrSummary(libraryDir, docs)
   const metrics = readMetrics(libraryDir)
-  const ocrSpeed = estimateOcrSpeed(metrics, pendingPages)
+  const ocrSpeed = estimateOcrSpeed(metrics, stats.pendingPages)
   const ocrProgress = analyzeOcrProgress(metrics, Date.now())
+  const progress = progressSnapshot(controller, libraryDir)
+  // 在跑 OCR：任务槽占着 index，或进度在两分钟内真的更新过（分块/向量化阶段
+  // ocrPages 不增长，只看缓存数会误报"未运行"）。没有 progress.json 的旧库
+  // 退回趋势判断，行为与 2.0.0 兼容。
+  const running = busy === 'index'
+    || (progress !== null ? progress.state === 'running' : ocrProgress.running)
+  // 速率没攒够采样点时，用最近一次真实 OCR 的耗时兜底，ETA 立刻可读。
+  const lastPageSeconds = Number(progress?.lastOcrSeconds) > 0
+    ? Number(progress.lastOcrSeconds)
+    : Number(progress?.lastPage?.seconds)
+  const secPerPage = ocrSpeed.secPerPage ?? (lastPageSeconds > 0 ? Math.round(lastPageSeconds * 10) / 10 : null)
+  const etaHours = ocrSpeed.etaHours ?? (secPerPage !== null
+    ? Math.round((stats.pendingPages * secPerPage / 3600) * 10) / 10
+    : null)
 
   const at = new Date().toISOString()
   const trend = sampleMetrics(libraryDir, {
     t: Date.now(),
     docs: index.docs,
     chunks: index.count,
-    ocrPages: donePages,
-    pendingPages,
+    ocrPages: stats.donePages,
+    pendingPages: stats.pendingPages,
   })
   const models = await cachedModels(safeSettings)
   const zoteroDiag = await probeZotero(options?.ctx ?? null, libraryDir)
@@ -482,14 +533,17 @@ export async function buildSnapshot(controller, options = {}) {
     lastAction: isPlainObject(state.lastAction) ? state.lastAction : null,
     lastActionResult: isPlainObject(state.lastActionResult) ? state.lastActionResult : null,
     index,
+    // 当前/上次进度：面板用它回答"正在扫哪一篇、第几页"。
+    progress,
     ocr: {
-      pendingPages,
-      donePages,
-      pendingDocs,
-      secPerPage: ocrSpeed.secPerPage,
-      etaHours: ocrSpeed.etaHours,
-      // running 看"最近 15 分钟内 ocrPages 有没有真增长"，而不是靠 busy 猜。
-      running: ocrProgress.running,
+      pendingPages: stats.pendingPages,
+      donePages: stats.donePages,
+      pendingDocs: stats.pendingDocs,
+      failedPages: stats.failedPages,
+      givenUpPages: stats.givenUpPages,
+      secPerPage,
+      etaHours,
+      running,
       lastAdvanceAt: ocrProgress.lastAdvanceAt,
       advancePerHour: ocrProgress.advancePerHour,
     },
@@ -540,7 +594,8 @@ function recordAction(controller, patch) {
 function startTask(controller, kind) {
   const runner = kind === 'sync' ? controller?.runSync : controller?.runIndex
   if (typeof runner !== 'function') return false
-  recordAction(controller, { lastAction: { action: kind, startedAt: new Date().toISOString() } })
+  // 新任务开始时清掉上一次的结果，避免面板把旧失败当成本次结果。
+  recordAction(controller, { lastAction: { action: kind, startedAt: new Date().toISOString() }, lastActionResult: null })
   let task
   try {
     task = Promise.resolve(runner.call(controller, {}))
@@ -571,6 +626,13 @@ async function handleAct(controller, req) {
   const busy = typeof controller?.busy === 'string' ? controller.busy : null
   if (action === 'sync' || action === 'index') {
     if (busy) return okEnvelope({ message: '当前有任务在跑：' + busy })
+    if (action === 'index') {
+      // 跨进程锁：命令行 scripts/build-index.mjs 可能正在跑，别让面板以为已经开始了。
+      const lock = readLock(controller?.libraryDir)
+      if (lock && !isLockStale(lock)) {
+        return okEnvelope({ message: '已有任务在跑（' + describeLock(lock) + '），请稍后再试' })
+      }
+    }
     if (!startTask(controller, action)) return failEnvelope('internal', '控制器缺少 ' + action + ' 能力')
     return okEnvelope({ message: action === 'sync' ? '已开始同步' : '已开始建索引' })
   }
@@ -644,7 +706,7 @@ function writeUiReadyMarker(controller) {
       at: new Date().toISOString(),
       routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
       pid: process.pid,
-      build: '2.0.0-ui',
+      build: '2.0.1-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由

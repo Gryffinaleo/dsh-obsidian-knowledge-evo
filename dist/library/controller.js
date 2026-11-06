@@ -14,6 +14,8 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { VECTOR_DIR } from './detect.js'
 import { listIndexes, readDocs } from './index-store.js'
+import { acquireLock, isLockStale, readLock, releaseLock } from './lock.js'
+import { ocrSummary } from './ocr-stats.js'
 import {
   CHUNKER_VERSION,
   buildIndex,
@@ -25,9 +27,11 @@ import {
   runtimePaths,
   searchIndex,
 } from './pipeline.js'
+import { appendProgressLog, createProgressWriter, formatProgressLine, readProgress } from './progress.js'
 import { describeState, readState, updateState } from './state.js'
 import { resolveLibrarySettings } from './settings.js'
 import { syncLibrary } from './sync.js'
+import { createTaskSlot } from './task-slot.js'
 import { MISSING_SERVICE_HINT, createZoteroReader } from './zotero.js'
 import { watchZotero } from './watch.js'
 
@@ -48,9 +52,88 @@ export function createLibraryController(options) {
   const logger = options.logger ?? console
   const baseDir = join(vaultPath, VECTOR_DIR)
   const runtime = ensureRuntime(runtimePaths({ VAULT: vaultPath, LIBRARY: libraryDir, LIBRARY_LOGS: join(libraryDir, 'logs') }))
-  let busy = null
+  const slot = createTaskSlot()
+  const progress = createProgressWriter(libraryDir)
   let cachedPython = null
   const counters = { events: 0, syncs: 0, indexRuns: 0 }
+
+  /** 上次进程异常退出会留下"只有 lastAction、没有结果"的记录；启动时补一条中断说明。 */
+  function recoverInterruptedRun() {
+    const current = readState(libraryDir)
+    if (!current.lastAction || current.lastActionResult) return
+    const lock = readLock(libraryDir)
+    if (lock && !isLockStale(lock)) return // 另一个进程还在跑，别乱写
+    try {
+      updateState(libraryDir, {
+        lastActionResult: { ok: false, error: '上次运行被中断（进程退出或重启）', at: new Date().toISOString() },
+      })
+    } catch {
+      // 状态文件写不进去不影响启动
+    }
+  }
+  recoverInterruptedRun()
+
+  /** 把一次进度事件合并进 progress.json，并把逐页日志落盘。 */
+  function trackProgress(event) {
+    if (!event || typeof event !== 'object') return
+    const rawPhase = String(event.phase || '')
+    const phase = rawPhase === 'embed:chunk' ? 'embed' : rawPhase
+    const patch = { phase }
+    if (event.docId) patch.docId = String(event.docId)
+    if (event.title) patch.title = String(event.title)
+    if (Number(event.index) > 0) patch.docIndex = Number(event.index)
+    if (Number(event.total) > 0) patch.docTotal = Number(event.total)
+    if (event.error) patch.message = String(event.error)
+    const pages = {}
+    if (Number(event.pages) > 0) pages.total = Number(event.pages)
+    if (Number(event.page) > 0) pages.done = Number(event.page)
+    if (Number(event.ocrDone) >= 0) pages.ocrDone = Number(event.ocrDone)
+    if (Number(event.ocrTotal) >= 0) pages.ocrTotal = Number(event.ocrTotal)
+    if (rawPhase === 'extract:reuse' && Number(event.pages) > 0) pages.total = Number(event.pages)
+    const existing = progress.current() || {}
+    patch.pages = { ...(existing.pages || {}), ...pages }
+    const chunks = {}
+    if (Number(event.chunksDone) >= 0 && Number(event.chunksTotal) > 0) {
+      chunks.done = Number(event.chunksDone)
+      chunks.total = Number(event.chunksTotal)
+    }
+    if (Object.keys(chunks).length) patch.chunks = { ...(existing.chunks || {}), ...chunks }
+    if (rawPhase === 'extract:page') {
+      patch.lastPage = {
+        no: Number(event.page) || 0,
+        ocr: event.ocr === true,
+        cached: event.cached === true,
+        seconds: Number(event.elapsed) || 0,
+      }
+      // 最近一页可能是纯文本页（耗时 0）；速率回退要用真正 OCR 的那一页耗时。
+      if (event.ocr === true && Number(event.elapsed) > 0) patch.lastOcrSeconds = Number(event.elapsed)
+    }
+    const next = progress.update(patch)
+    if (rawPhase === 'extract:doc') {
+      // 与 start 行区分开：一行说"这篇共多少页、要 OCR 多少页"。
+      appendProgressLog(libraryDir, [next.docId, '共 ' + (Number(event.pages) || 0) + ' 页，需 OCR ' + (Number(event.ocrTotal) || 0) + ' 页'].filter(Boolean).join(' '))
+    } else if (rawPhase === 'start' || rawPhase === 'extract:page' || rawPhase === 'error') {
+      const line = formatProgressLine(next)
+      if (line) appendProgressLog(libraryDir, line)
+    }
+  }
+
+  function beginProgress(kind) {
+    progress.update({
+      state: 'running',
+      action: kind,
+      startedAt: new Date().toISOString(),
+      phase: 'start',
+      docId: null,
+      title: '',
+      docIndex: 0,
+      docTotal: 0,
+      pages: { done: 0, total: 0, ocrDone: 0, ocrTotal: 0 },
+      chunks: { done: 0, total: 0 },
+      lastPage: null,
+      message: null,
+    })
+  }
 
   /**
    * 运行期设置：每次用到都重新解析，界面保存的 settings-ui.json 因此立即生效。
@@ -89,9 +172,20 @@ export function createLibraryController(options) {
     return discoverStorageDocs(storage)
   }
 
-  async function runIndex(input = {}) {
-    if (busy) return { ok: false, error: '已有任务在跑：' + busy, busy }
-    busy = 'index'
+  /**
+   * 建索引。`options.reentrant` 用于 sync 内部续跑索引：外层已占着 'sync'，
+   * 这里再占 'index' 但结束时恢复成 'sync' 而不是清空。
+   */
+  async function runIndex(input = {}, options = {}) {
+    const claim = slot.claim('index', { reentrant: options.reentrant === true })
+    if (!claim.ok) return { ok: false, error: '已有任务在跑：' + claim.busy, busy: claim.busy }
+    const lock = acquireLock(libraryDir)
+    if (!lock.ok) {
+      slot.release(claim.previous)
+      return { ok: false, error: lock.error || '索引锁被占用', busy: slot.busy }
+    }
+    beginProgress('index')
+    let failure = null
     try {
       let docs = indexDocs()
       const only = text(input.only).trim()
@@ -99,8 +193,10 @@ export function createLibraryController(options) {
         const keys = new Set(only.split(',').map(item => item.trim()).filter(Boolean))
         docs = docs.filter(doc => keys.has(doc.docId))
       }
-      if (Number(input.limit) > 0) docs = docs.slice(0, Number(input.limit))
-      if (!docs.length) return { ok: false, error: '没有可索引的文献（Zotero 数据目录为空，或 --only 没命中）' }
+      if (!docs.length) {
+        progress.update({ message: '没有可索引的文献（Zotero 数据目录为空，或 --only 没命中）' })
+        return { ok: false, error: '没有可索引的文献（Zotero 数据目录为空，或 --only 没命中）' }
+      }
       const exe = await python()
       const summary = await buildIndex({
         docs,
@@ -109,20 +205,40 @@ export function createLibraryController(options) {
         baseDir,
         pythonExe: exe,
         force: input.force === true,
-        onProgress: input.onProgress,
+        // limit 交给 buildIndex 在"待办优先"排序之后截断，而不是先按目录顺序切片。
+        limit: Number(input.limit) || 0,
+        onProgress: event => {
+          trackProgress(event)
+          if (typeof input.onProgress === 'function') input.onProgress(event)
+        },
       })
       counters.indexRuns += 1
+      progress.update({
+        state: 'idle',
+        phase: 'done',
+        message: '完成：处理 ' + summary.processed + ' 篇，失败 ' + summary.failed + ' 篇',
+      })
       return { ok: summary.failed === 0, ...summary }
+    } catch (error) {
+      failure = error
+      progress.update({ state: 'idle', phase: 'error', message: String(error?.message || error) })
+      throw error
     } finally {
-      busy = null
+      if (!failure) progress.update({ state: 'idle' })
+      progress.flush()
+      releaseLock(libraryDir)
+      slot.release(claim.previous)
     }
   }
 
   async function runSync(input = {}) {
-    if (busy) return { ok: false, error: '已有任务在跑：' + busy, busy }
+    const claim = slot.claim('sync')
+    if (!claim.ok) return { ok: false, error: '已有任务在跑：' + claim.busy, busy: claim.busy }
     const reader = createZoteroReader(ctx)
-    if (!reader) return { ok: false, error: MISSING_SERVICE_HINT }
-    busy = 'sync'
+    if (!reader) {
+      slot.release(claim.previous)
+      return { ok: false, error: MISSING_SERVICE_HINT }
+    }
     try {
       const exe = await python()
       const current = state()
@@ -139,10 +255,11 @@ export function createLibraryController(options) {
         writeState: next => updateState(libraryDir, next),
       })
       // 镜像变了就顺手把向量化跟上，用户不必记着还要单独点一次索引。
+      // 这里必须走 reentrant：外层占着 'sync'，普通 claim 会被自己挡掉。
       let indexed = null
       if (summary.mirrored > 0 && input.index !== false) {
         try {
-          indexed = await runIndex({})
+          indexed = await runIndex({}, { reentrant: true })
         } catch (error) {
           indexed = { ok: false, error: String(error?.message || error) }
         }
@@ -151,7 +268,7 @@ export function createLibraryController(options) {
       counters.syncs += 1
       return { ok: summary.ok, ...summary, indexed }
     } finally {
-      busy = null
+      slot.release(claim.previous)
     }
   }
 
@@ -183,7 +300,11 @@ export function createLibraryController(options) {
     runSync,
     runSearch,
     get busy() {
-      return busy
+      return slot.busy
+    },
+    /** 当前/上次进度（面板与 lit_status 共用；优先内存里的最新值）。 */
+    progress() {
+      return progress.current() ?? readProgress(libraryDir)
     },
     isPaused: () => state().paused === true,
     pause() {
@@ -212,14 +333,51 @@ export function createLibraryController(options) {
   }
 }
 
+/** 阶段名的中文说法（面板与状态文本共用）。 */
+export function phaseLabel(phase) {
+  const table = {
+    start: '开始',
+    fingerprint: '计算指纹',
+    extract: '扫描页面',
+    'extract:doc': '扫描页面',
+    'extract:page': 'OCR 逐页',
+    'extract:reuse': '复用页面缓存',
+    chunk: '分块',
+    embed: '向量化',
+    skip: '跳过（无变化）',
+    done: '已完成',
+    error: '出错',
+  }
+  return table[String(phase ?? '')] ?? String(phase ?? '')
+}
+
+/**
+ * 把 progress.json 压成一句人话：
+ * `正在处理：无线电电子学计量（KCFYG7KU） 第 2/32 篇，第 55/972 页，OCR 逐页`
+ * 没有进度时退回 `空闲` / `当前任务：index`。
+ */
+export function describeProgress(progress, busy = null) {
+  const p = progress && typeof progress === 'object' ? progress : null
+  if (!p || !p.docId) return busy ? '当前任务：' + busy : '空闲'
+  const head = [String(p.title || ''), String(p.docId)].filter(Boolean).join('（') + (p.title ? '）' : '')
+  const queue = Number(p.docIndex) > 0 ? ' 第 ' + p.docIndex + '/' + (Number(p.docTotal) || '?') + ' 篇' : ''
+  const pages = p.pages && typeof p.pages === 'object' ? p.pages : {}
+  const page = Number(pages.done) > 0 && Number(pages.total) > 0 ? '，第 ' + pages.done + '/' + pages.total + ' 页' : ''
+  const phase = p.phase === 'done' ? '' : phaseLabel(p.phase)
+  const prefix = p.state === 'running'
+    ? '正在处理'
+    : p.phase === 'error' ? '上次失败' : p.phase === 'done' ? '上次完成' : '上次停在'
+  return prefix + '：' + head + queue + page + (phase ? '，' + phase : '')
+}
+
 /** 组装给人看的摘要文本（工具输出与 `/lit` 共用）。 */
 export function formatStatus(controller) {
   const current = controller.state()
   const docs = readDocs(controller.baseDir)
   const indexes = listIndexes(controller.baseDir)
   const indexed = docs.filter(doc => doc.fingerprint).length
-  const needsOcr = docs.reduce((sum, doc) => sum + (Number(doc.needsOcr) || 0), 0)
-  const ocrDone = docs.reduce((sum, doc) => sum + (Number(doc.ocrPages) || 0), 0)
+  const stats = ocrSummary(controller.libraryDir, docs)
+  const progress = typeof controller.progress === 'function' ? controller.progress() : null
   const rows = [
     '状态：' + describeState(current),
     '库：' + controller.vaultPath,
@@ -229,10 +387,13 @@ export function formatStatus(controller) {
     '索引：' + (indexes.length
       ? indexes.map(item => item.name + '（' + item.count + ' 块，' + Math.round(item.bytes / 1048576) + ' MB）').join('；')
       : '尚未建立'),
-    '文献：已索引 ' + indexed + '/' + docs.length + ' 篇；无文本层待 OCR ' + needsOcr + ' 页（已处理 ' + ocrDone + ' 页）',
+    '文献：已索引 ' + indexed + '/' + docs.length + ' 篇；无文本层待 OCR ' + stats.pendingPages + ' 页（已处理 ' + stats.donePages + ' 页）',
+    '当前：' + describeProgress(progress, controller.busy),
     '触发：文件事件驱动' + (controller.settings.autoSyncOnStart ? '，加载时补跑一次' : '，加载时不补跑') + '；累计事件 ' + controller.counters.events + ' 次',
   ]
-  if (controller.busy) rows.push('当前任务：' + controller.busy)
+  if (stats.failedPages > 0 || stats.givenUpPages > 0) {
+    rows.push('OCR 失败页：最近一轮 ' + stats.failedPages + ' 页待重试，另有 ' + stats.givenUpPages + ' 页已放弃（连续 3 次失败）')
+  }
   if (current.pendingEvents) rows.push('暂停期间累计变更：' + current.pendingEvents + ' 次')
   return rows.join('\n')
 }
