@@ -62,6 +62,44 @@ export function upsertDocs(baseDir, records) {
   return merged
 }
 
+/**
+ * 镜像元数据回填：把 citekey / notePath / itemKey 等写进 **已存在** 的 docs.jsonl 条目。
+ *
+ * 只更新、不新增、不重嵌。用途是修好镜像后立刻让既有向量索引的检索引文指向
+ * `[[笔记]]`——否则那 366 条旧记录要么永远没有 notePath，要么得整库重跑一遍。
+ * @param {string} baseDir 向量根目录（04Embedded-vector）
+ * @param {Object<string, object>} metadataByDocId docId → 镜像字段
+ * @returns {{updated:number, missing:string[]}}
+ */
+export function backfillDocMetadata(baseDir, metadataByDocId) {
+  const patch = metadataByDocId && typeof metadataByDocId === 'object' ? metadataByDocId : {}
+  const keys = Object.keys(patch)
+  if (keys.length === 0) return { updated: 0, missing: [] }
+  const docs = readDocs(baseDir)
+  const present = new Set()
+  let updated = 0
+  const next = docs.map(doc => {
+    present.add(doc.docId)
+    const meta = patch[doc.docId]
+    if (!meta || typeof meta !== 'object') return doc
+    const merged = { ...doc }
+    let changed = false
+    for (const key of ['itemKey', 'citekey', 'title', 'author', 'year', 'notePath', 'pdfStem']) {
+      const value = meta[key]
+      if (value === undefined || value === null || value === '') continue
+      if (merged[key] !== value) {
+        merged[key] = value
+        changed = true
+      }
+    }
+    if (changed) updated += 1
+    return merged
+  })
+  const missing = keys.filter(docId => !present.has(docId))
+  if (updated > 0) writeDocs(baseDir, next)
+  return { updated, missing }
+}
+
 /** 列出所有已建好的模型索引目录（含 meta.json 的才算），按更新时间倒序。 */
 export function listIndexes(baseDir) {
   if (!existsSync(baseDir)) return []

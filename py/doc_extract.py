@@ -124,7 +124,7 @@ def prescan(doc, limit, min_text_chars):
 
 
 def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout, use_ocr, min_text_chars,
-        max_pages):
+        max_pages, stop_file=""):
     started = time.time()
     doc = pymupdf.open(pdf)
     total = doc.page_count
@@ -144,7 +144,13 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
     failed = 0
     given_up = 0
     failed_pages = []
+    stopped = False
     for page_no in range(1, limit + 1):
+        # 停止标记由宿主写入（面板「停止当前任务」）：每页之间检查一次，
+        # 已完成页的 OCR 缓存全部保留，续跑时命中缓存、不必重做。
+        if stop_file and os.path.exists(stop_file):
+            stopped = True
+            break
         page = doc[page_no - 1]
         body = texts[page_no - 1]
         source = "text"
@@ -228,6 +234,8 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
         "pdf": pdf,
         "out": out,
         "pages": limit,
+        "processed": len(rows),
+        "stopped": stopped,
         "totalPages": total,
         "textPages": text_pages,
         "ocrPages": ocr_pages,
@@ -256,13 +264,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--min-text-chars", type=int, default=ocr_mod.MIN_TEXT_CHARS)
     ap.add_argument("--max-pages", type=int, default=0)
     ap.add_argument("--no-ocr", action="store_true")
+    ap.add_argument("--stop-file", default="", help="宿主写入这个文件后，逐页循环在下一页之前停下")
     args = ap.parse_args(argv)
     if not os.path.isfile(args.pdf):
         return fail("PDF 不存在：%s" % args.pdf)
     try:
         emit(run(args.pdf, args.doc_id, args.out, args.ocr_cache or os.path.join(os.path.dirname(args.out), "ocr"),
                  args.ocr_model, args.host, args.dpi, args.num_ctx, args.prompt, args.timeout, not args.no_ocr,
-                 args.min_text_chars, args.max_pages))
+                 args.min_text_chars, args.max_pages, args.stop_file))
     except Exception as exc:  # noqa: BLE001
         return fail(str(exc))
     return 0

@@ -7,6 +7,7 @@ import {
   MANAGED_BEGIN,
   MANAGED_END,
   authorsOf,
+  figureCommand,
   managedSection,
   mergeManaged,
   moveToTrash,
@@ -14,6 +15,7 @@ import {
   recordFiles,
   renderNote,
   renderPagesMarkdown,
+  syncLibrary,
   zoneForItemType,
 } from '../dist/library/sync.js'
 
@@ -145,3 +147,90 @@ test('recordFiles 汇总一条记录名下所有受管文件', () => {
   ])
   assert.deepEqual(recordFiles(null), [])
 })
+
+test('抽图命令：默认不加 --fallback-page / --captions，开启才加', () => {
+  assert.deepEqual(
+    figureCommand({ ocrDpi: 150 }, 'a.pdf', 'out'),
+    ['--pdf', 'a.pdf', '--out-dir', 'out', '--dpi', '150'],
+  )
+  const withFallback = figureCommand({ ocrDpi: 200, figurePageFallback: true }, 'a.pdf', 'out')
+  assert.ok(withFallback.includes('--fallback-page'))
+  assert.ok(!withFallback.includes('--captions'))
+  assert.equal(withFallback[withFallback.indexOf('--dpi') + 1], '200')
+  const withCaptions = figureCommand({ ocrDpi: 150, figureCaptions: true }, 'a.pdf', 'out')
+  assert.ok(withCaptions.includes('--captions'))
+  const withLayout = figureCommand({ ocrDpi: 150, layoutModelPath: 'D:/m.pt' }, 'a.pdf', 'out')
+  assert.deepEqual(withLayout.slice(-2), ['--layout-model', 'D:/m.pt'])
+  // 未配置时不能出现空字符串参数（figures.py 会把它当路径）。
+  assert.equal(withLayout.includes(''), false)
+})
+
+/** 假 Zotero reader：一次返回全部条目，itemDetail 原样回 ref。 */
+function fakeReader(keys) {
+  return {
+    async listItems() {
+      return {
+        total: keys.length,
+        items: keys.map(key => ({ ref: 'zotero://user/0/item/' + key })),
+        nextOffset: null,
+      }
+    },
+    async itemDetail(row) {
+      return { ref: row.ref, itemType: 'journalArticle', title: 'T ' + row.ref }
+    },
+  }
+}
+
+function fakeMirror(record, call) {
+  return async input => {
+    if (typeof call === 'function') call(input)
+    return {
+      docId: record.docId,
+      itemKey: record.itemKey,
+      notePath: '02Literature/' + record.docId + '.md',
+      noteWritten: true,
+      ...record,
+    }
+  }
+}
+
+test('syncLibrary 每篇镜像完就增量并进 state.docs（停止也保留进度）', async () => {
+  const merged = []
+  let replaced = null
+  const summary = await syncLibrary({
+    reader: fakeReader(['A1A1A1A1', 'A2A2A2A2', 'A3A3A3A3']),
+    settings: {},
+    vault: tempDir('merge'),
+    state: { docs: {} },
+    libraryDir: tempDir('merge-lib'),
+    dryRun: false,
+    mergeDocs: docs => merged.push(docs),
+    replaceDocs: docs => { replaced = docs },
+    mirrorItemImpl: fakeMirror({ noteWritten: true }),
+  })
+  assert.equal(summary.mirrored, 3)
+  assert.deepEqual(merged.map(item => Object.keys(item)[0]), ['A1A1A1A1', 'A2A2A2A2', 'A3A3A3A3'])
+  // 整轮跑完才整表替换（负责清理换主附件的旧键）
+  assert.deepEqual(Object.keys(replaced).sort(), ['A1A1A1A1', 'A2A2A2A2', 'A3A3A3A3'])
+})
+
+test('syncLibrary 被停止时：已扫到的篇目并入 docs，不做整表替换', async () => {
+  const merged = []
+  let replaced = null
+  const summary = await syncLibrary({
+    reader: fakeReader(['B1B1B1B1', 'B2B2B2B2', 'B3B3B3B3']),
+    settings: {},
+    vault: tempDir('stop'),
+    state: { docs: { OLD: { notePath: '02Literature/OLD.md' } } },
+    libraryDir: tempDir('stop-lib'),
+    shouldStop: () => merged.length >= 1,
+    mergeDocs: docs => merged.push(docs),
+    replaceDocs: docs => { replaced = docs },
+    mirrorItemImpl: fakeMirror({ noteWritten: true }),
+  })
+  assert.equal(summary.stopped, true)
+  assert.equal(replaced, null)
+  assert.equal(merged.length, 1)
+  assert.deepEqual(Object.keys(merged[0]), ['B1B1B1B1'])
+})
+

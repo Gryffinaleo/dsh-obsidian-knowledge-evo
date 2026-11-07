@@ -292,9 +292,16 @@ def run(args) -> dict:
     appended = 0
     patched = 0
     failed = 0
+    stopped = False
     with open(vec_path, "r+b" if os.path.isfile(vec_path) else "wb") as vec:
         vec.seek(0, os.SEEK_END)
         for start in range(0, len(pending), args.batch):
+            # 面板「停止当前任务」：按批检查停止标记。停在批边界，已写入的向量
+            # 尾部由下一次 repair() 按 chunks.jsonl 行数裁掉，不会留下错位索引。
+            if args.stop_file and os.path.exists(args.stop_file):
+                stopped = True
+                print("[embed] 收到停止标记，停在 %d/%d" % (start, len(pending)), file=sys.stderr)
+                break
             batch = pending[start:start + args.batch]
             texts = [embed_text(c) for c in batch]
             try:
@@ -323,6 +330,19 @@ def run(args) -> dict:
             print("[embed] %d/%d (%.0f%%) %.1f 块/秒" % (done, len(pending), 100.0 * done / len(pending), rate),
                   file=sys.stderr)
         os.fsync(vec.fileno())
+
+    if stopped:
+        # 不重写 chunks.jsonl / meta.json：这次嵌入不完整，整篇下次重做，
+        # 半截向量由下一次 repair() 修剪。返回 stopped 让宿主如实记账。
+        summary.update({
+            "stopped": True,
+            "appended": appended,
+            "patched": patched,
+            "failed": failed,
+            "count": len(rows),
+            "seconds": round(time.time() - started, 1),
+        })
+        return summary
 
     # chunks.jsonl is rewritten last: a crash before this leaves the vector tail
     # longer than the row list, which repair() trims on the next run.
@@ -382,6 +402,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--trash-dir", default="")
     ap.add_argument("--max-chunks", type=int, default=0)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--stop-file", default="", help="宿主写入这个文件后，按批停下来（停在批边界）")
     args = ap.parse_args(argv)
     try:
         emit(run(args))

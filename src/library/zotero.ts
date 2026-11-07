@@ -118,11 +118,24 @@ export function createZoteroReader(ctx) {
   }
 }
 
-/** 从 `zotero://user/0/item/<KEY>` 或 attachment ref 里取 KEY。 */
+/** Zotero 对象 key 固定 8 位字母数字。 */
+const ZOTERO_KEY = /^[A-Za-z0-9]{8}$/
+
+/**
+ * 从 `zotero://user/0/item/<KEY>`（或 attachment/collection ref）里取 KEY。
+ *
+ * Zotero 10+ 会在 ref 末尾追加 `?server=<Zotero-Server-ID>`，可能还有 `#锚点`。
+ * 这些不是 key 的一部分：带进 `storage/<key>` 查找会永远 ENOENT，镜像于是把
+ * 每一篇都判成"没有 PDF 附件"——这正是"同步 0 篇、向量化却有 366 篇"的根因。
+ * 非法形状返回空串，由调用方按"取不到 key"处理。
+ */
 export function refKey(ref) {
-  const text = String(ref ?? '')
-  const at = text.lastIndexOf('/')
-  return at >= 0 ? text.slice(at + 1) : ''
+  const text = String(ref ?? '').trim()
+  if (!text) return ''
+  const path = text.split('#')[0].split('?')[0]
+  const at = path.lastIndexOf('/')
+  const key = at >= 0 ? path.slice(at + 1) : path
+  return ZOTERO_KEY.test(key) ? key : ''
 }
 
 /** 列出某附件 key 的 storage 目录里的文件（只读目录，不动数据库）。 */

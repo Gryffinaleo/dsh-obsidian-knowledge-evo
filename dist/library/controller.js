@@ -10,25 +10,31 @@
  *
  * @module dsh-obsidian-knowledge-evo/library/controller
  */
-import { existsSync } from 'node:fs'
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { VECTOR_DIR } from './detect.js'
-import { listIndexes, readDocs } from './index-store.js'
+import { backfillDocMetadata, listIndexes, readDocs } from './index-store.js'
 import { acquireLock, isLockStale, readLock, releaseLock } from './lock.js'
 import { ocrSummary } from './ocr-stats.js'
 import {
   CHUNKER_VERSION,
   buildIndex,
+  buildSupplementaryIndex,
   discoverStorageDocs,
   doctorReport,
   ensureRuntime,
   listModels,
+  resolveOcrProvider,
   resolvePython,
   runtimePaths,
   searchIndex,
+  stopFilePath,
 } from './pipeline.js'
+import { MineruClient } from './mineru-client.js'
+import { quotaView, recordUsage, tokenExpiryView, tokenFingerprint } from './mineru-quota.js'
+import { renderIndexStatus, updateNoteStatus } from './note-status.js'
 import { appendProgressLog, createProgressWriter, formatProgressLine, readProgress } from './progress.js'
-import { describeState, readState, updateState } from './state.js'
+import { describeState, readState, updateState, writeDocsMap } from './state.js'
 import { resolveLibrarySettings } from './settings.js'
 import { syncLibrary } from './sync.js'
 import { createTaskSlot } from './task-slot.js'
@@ -45,6 +51,28 @@ function bullet(rows) {
 }
 
 /**
+ * 从镜像结果里挑出可回填 docs.jsonl 的元数据。
+ * 只带"笔记已存在"的条目：没有笔记的条目回填 notePath 没有意义。
+ */
+export function mirrorMetadataForBackfill(docs) {
+  const source = docs && typeof docs === 'object' ? docs : {}
+  const out = {}
+  for (const [docId, record] of Object.entries(source)) {
+    if (!docId || !record || typeof record !== 'object' || !record.notePath) continue
+    out[docId] = {
+      itemKey: record.itemKey ?? '',
+      citekey: record.citekey ?? '',
+      title: record.title ?? '',
+      author: record.author ?? '',
+      year: record.year ?? '',
+      notePath: record.notePath ?? '',
+      pdfStem: record.pdfStem ?? '',
+    }
+  }
+  return out
+}
+
+/**
  * @param {{ctx:object, settings:object, platformConfig?:object, vaultPath:string, libraryDir:string, logger?:object}} options
  */
 export function createLibraryController(options) {
@@ -55,7 +83,186 @@ export function createLibraryController(options) {
   const slot = createTaskSlot()
   const progress = createProgressWriter(libraryDir)
   let cachedPython = null
+  // 「停止当前任务」的进程内信号：python 逐页/逐批检查 stop.flag，宿主在篇间检查它。
+  let stopRequested = false
+  // 本次任务临时把 OCR 后端切到 Ollama（用户在额度气泡里选"是"）。
+  let ocrProviderOverride = null
+  let decisionTimer = null
   const counters = { events: 0, syncs: 0, indexRuns: 0 }
+
+  function clearStopSignal() {
+    stopRequested = false
+    try {
+      const file = stopFilePath(runtime)
+      if (existsSync(file)) unlinkSync(file)
+    } catch {
+      // 删不掉标记不影响任务：下一次开始时会先重置信号
+    }
+  }
+
+  /**
+   * 停止当前任务（不是暂停自动同步）：写停止标记 + state.interrupted，
+   * 让正在跑的 python 在下一页/下一批边界退出，已完成的页缓存全部保留。
+   */
+  function requestStop() {
+    const busy = slot.busy
+    if (!busy) return { stopped: false, busy: null }
+    stopRequested = true
+    try {
+      writeFileSync(stopFilePath(runtime), new Date().toISOString() + '\n', 'utf8')
+    } catch {
+      // 写不进停止标记时仍有进程内信号兜底（篇边界）
+    }
+    const interrupted = { action: busy, at: new Date().toISOString(), docId: progress.current()?.docId ?? null }
+    try {
+      updateState(libraryDir, { interrupted })
+    } catch {
+      // 状态写不进去不影响停止
+    }
+    progress.update({ state: 'stopped', message: '正在停止：当前页/当前批完成后结束（已完成进度已缓存）' })
+    progress.flush()
+    return { stopped: true, busy, interrupted }
+  }
+
+  function clearInterrupted() {
+    try {
+      updateState(libraryDir, { interrupted: null })
+    } catch {
+      // 清理失败只影响"恢复自动续跑"，不影响任务本身
+    }
+  }
+
+  // ── MinerU 额度/Token 决策 ─────────────────────────────────────────────
+  function clearDecisionTimer() {
+    if (decisionTimer) {
+      clearTimeout(decisionTimer)
+      decisionTimer = null
+    }
+  }
+
+  /** 当前待确认决策（来自 library-state.json；重启后仍能看到气泡）。 */
+  function pendingDecision() {
+    const value = readState(libraryDir).pendingDecision
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+  }
+
+  function clearPendingDecision() {
+    clearDecisionTimer()
+    try {
+      updateState(libraryDir, { pendingDecision: null })
+    } catch {
+      // 清理失败最多让气泡多显示一次
+    }
+  }
+
+  /**
+   * 给一个待确认决策挂超时：到点仍未回答就按"否"处理（停任务+暂停同步）。
+   * 进程重启后也会用持久化的 pendingDecision 重新挂一次。
+   */
+  function armDecisionTimeout(decision) {
+    clearDecisionTimer()
+    const timeoutMs = Number(currentSettings().mineruDecisionTimeoutMs)
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return
+    decisionTimer = setTimeout(() => {
+      decisionTimer = null
+      const current = pendingDecision()
+      if (!current || current.at !== decision.at) return
+      clearPendingDecision()
+      progress.update({ state: 'stopped', phase: 'stopped', message: '等待确认超时：已停止任务并暂停自动同步' })
+      progress.flush()
+      try { controller.pause() } catch { /* 忽略 */ }
+    }, timeoutMs)
+    if (typeof decisionTimer.unref === 'function') decisionTimer.unref()
+  }
+
+  /**
+   * 写入待确认决策并暂停队列（不关锁：任务已经停在篇边界，随时可继续）。
+   */
+  function setPendingDecision(payload) {
+    const decision = { ...payload, at: new Date().toISOString() }
+    try {
+      updateState(libraryDir, { pendingDecision: decision })
+    } catch {
+      // 状态写不进去时仍显示本次会话内的进度提示
+    }
+    progress.update({
+      state: 'waiting-user',
+      phase: 'mineru:decision',
+      message: String(decision.message || '等待确认：是否改用本地 Ollama 继续？'),
+    })
+    progress.flush()
+    armDecisionTimeout(decision)
+    return decision
+  }
+
+  /**
+   * 回答 MinerU 决策。
+   * @param {boolean} useLocalOcr true = 本次任务改用 Ollama 继续；false = 停止任务并暂停自动同步
+   * @returns {{ok:boolean, action:'continue'|'stopped', message:string, error?:string}}
+   */
+  function respondToMineruDecision(useLocalOcr) {
+    const current = pendingDecision()
+    if (!current) return { ok: false, action: 'stopped', error: '没有待确认的 MinerU 决策', message: '没有待确认的 MinerU 决策' }
+    clearPendingDecision()
+    if (useLocalOcr === true) {
+      ocrProviderOverride = 'ollama'
+      progress.update({ state: 'idle', phase: 'start', message: '已切换本地 Ollama，继续本轮建索引' })
+      progress.flush()
+      return { ok: true, action: 'continue', message: '已切换本地 Ollama，继续建索引' }
+    }
+    progress.update({ state: 'stopped', phase: 'stopped', message: '已停止：MinerU 不可用，自动同步已暂停' })
+    progress.flush()
+    // 理论上等待确认时没有任务在跑；若用户手动又起了任务，这里也一并停掉。
+    try { if (slot.busy) requestStop() } catch { /* 忽略 */ }
+    try { controller.pause() } catch { /* 暂停失败只影响自动同步 */ }
+    return { ok: true, action: 'stopped', message: '已停止当前任务，并暂停自动同步' }
+  }
+
+  /** 面板/工具用的 MinerU 状态：后端、Token 是否配置、今日额度、待决策。 */
+  function mineruStatus() {
+    const settings = currentSettings()
+    const provider = resolveOcrProvider(settings, ocrProviderOverride)
+    const quota = quotaView(libraryDir, settings.mineruDailyPageLimit)
+    const pending = pendingDecision()
+    const expiry = tokenExpiryView(settings.mineruApiToken, settings.mineruTokenSetAt)
+    return {
+      provider,
+      enabled: provider === 'mineru',
+      tokenSet: Boolean(String(settings.mineruApiToken || '').trim()),
+      tokenFingerprint: tokenFingerprint(settings.mineruApiToken),
+      tokenSetAt: settings.mineruTokenSetAt || '',
+      tokenExpiresAt: expiry.at,
+      tokenExpiresEstimated: expiry.estimated,
+      day: quota.day,
+      pagesToday: quota.pages,
+      filesToday: quota.files,
+      dailyPageLimit: quota.limit,
+      remainingPages: quota.remaining,
+      exhausted: quota.exhausted,
+      resetAt: quota.resetAt,
+      waiting: Boolean(pending),
+      lastError: pending ? String(pending.message || '') : '',
+    }
+  }
+
+  /** 设置页「测试 Token」：提交官方 1 页演示 PDF（消耗 1 页额度）。 */
+  async function testMineruToken() {
+    const settings = currentSettings()
+    const token = String(settings.mineruApiToken || '').trim()
+    if (!token) return { ok: false, message: '尚未填写 MinerU Token。' }
+    const client = new MineruClient({
+      baseUrl: settings.mineruBaseUrl,
+      token,
+      pollIntervalMs: settings.mineruPollIntervalMs,
+      requestTimeoutMs: settings.mineruRequestTimeoutMs,
+    })
+    const result = await client.testToken()
+    if (result.ok) {
+      try { recordUsage(libraryDir, { pages: 1, files: 1, token }) } catch { /* 记账失败不影响测试结果 */ }
+      return { ok: true, message: String(result.message || 'Token 有效。') }
+    }
+    return { ok: false, message: String(result.message || 'Token 测试失败。') }
+  }
 
   /** 上次进程异常退出会留下"只有 lastAction、没有结果"的记录；启动时补一条中断说明。 */
   function recoverInterruptedRun() {
@@ -72,6 +279,13 @@ export function createLibraryController(options) {
     }
   }
   recoverInterruptedRun()
+  // 进程重启后，持久化的 MinerU 待确认决策要重新挂超时，否则气泡会永久悬着。
+  try {
+    const persistedDecision = pendingDecision()
+    if (persistedDecision) armDecisionTimeout(persistedDecision)
+  } catch {
+    // 读取失败不阻断启动
+  }
 
   /** 把一次进度事件合并进 progress.json，并把逐页日志落盘。 */
   function trackProgress(event) {
@@ -83,6 +297,9 @@ export function createLibraryController(options) {
     if (event.title) patch.title = String(event.title)
     if (Number(event.index) > 0) patch.docIndex = Number(event.index)
     if (Number(event.total) > 0) patch.docTotal = Number(event.total)
+    // 待办队列位置：跳过的不占号，与"本轮扫描位置"分开记。
+    if (Number(event.queueIndex) > 0) patch.queueIndex = Number(event.queueIndex)
+    if (Number(event.queueTotal) > 0) patch.queueTotal = Number(event.queueTotal)
     if (event.error) patch.message = String(event.error)
     const pages = {}
     if (Number(event.pages) > 0) pages.total = Number(event.pages)
@@ -106,7 +323,13 @@ export function createLibraryController(options) {
         seconds: Number(event.elapsed) || 0,
       }
       // 最近一页可能是纯文本页（耗时 0）；速率回退要用真正 OCR 的那一页耗时。
-      if (event.ocr === true && Number(event.elapsed) > 0) patch.lastOcrSeconds = Number(event.elapsed)
+      if (event.ocr === true && Number(event.elapsed) > 0) {
+        patch.lastOcrSeconds = Number(event.elapsed)
+        // 同时累计本次运行的 OCR 总耗时/页数：单页可能是表格异常慢的 200+ 秒，
+        // 用"本次平均"给面板一个比"最近一页"稳得多的速率。
+        patch.ocrSecondsSum = (Number(existing.ocrSecondsSum) || 0) + Number(event.elapsed)
+        patch.ocrCount = (Number(existing.ocrCount) || 0) + 1
+      }
     }
     const next = progress.update(patch)
     if (rawPhase === 'extract:doc') {
@@ -128,9 +351,14 @@ export function createLibraryController(options) {
       title: '',
       docIndex: 0,
       docTotal: 0,
+      queueIndex: 0,
+      queueTotal: 0,
       pages: { done: 0, total: 0, ocrDone: 0, ocrTotal: 0 },
       chunks: { done: 0, total: 0 },
       lastPage: null,
+      lastOcrSeconds: 0,
+      ocrSecondsSum: 0,
+      ocrCount: 0,
       message: null,
     })
   }
@@ -153,23 +381,77 @@ export function createLibraryController(options) {
     return cachedPython
   }
 
-  /** 索引用的 doc 列表：优先用镜像记下的主 PDF，没有镜像就走 storage 目录发现。 */
+  /**
+   * 索引用的 doc 列表：**始终**从 storage 目录发现全库，再用镜像记录补元数据。
+   *
+   * 不能"有镜像记录就只返回镜像记录"：同步是逐篇进行的，中途 `state.docs` 只有
+   * 前几篇，按它当"全库"会把面板和建索引都缩成 1 篇（2.2.1 实测踩到）。
+   */
   function indexDocs() {
-    const mirrored = Object.entries(state().docs ?? {})
-      .filter(([, record]) => record?.mainPdf && existsSync(record.mainPdf))
-      .map(([docId, record]) => ({
-        docId,
-        pdfPath: record.mainPdf,
-        pdfStem: record.pdfStem || docId,
-        title: record.title ?? '',
-        author: record.author ?? '',
-        year: record.year ?? '',
-        citekey: record.citekey ?? '',
-        notePath: record.notePath ?? '',
-      }))
-    if (mirrored.length) return mirrored
     const storage = join(currentSettings().zoteroDataDir || '', 'storage')
-    return discoverStorageDocs(storage)
+    const discovered = discoverStorageDocs(storage)
+    const byDocId = new Map(discovered.map(doc => [doc.docId, doc]))
+    const byStem = new Map(discovered.map(doc => [doc.pdfStem, doc]))
+    for (const [docId, record] of Object.entries(state().docs ?? {})) {
+      if (!record?.mainPdf || !existsSync(record.mainPdf)) continue
+      const base = byDocId.get(docId) || byStem.get(record.pdfStem || '') || null
+      const merged = {
+        ...(base ?? {}),
+        docId: base?.docId || docId,
+        // 条目 key 只用于回写状态与排错；docId 与 docs.jsonl / storage 目录保持同一口径。
+        itemKey: record.itemKey ?? '',
+        pdfPath: record.mainPdf,
+        pdfStem: record.pdfStem || base?.pdfStem || docId,
+        title: record.title || base?.title || record.pdfStem || docId,
+        author: record.author || base?.author || '',
+        year: String(record.year ?? base?.year ?? ''),
+        citekey: record.citekey || base?.citekey || '',
+        notePath: record.notePath || base?.notePath || '',
+      }
+      byDocId.set(merged.docId, merged)
+    }
+    return [...byDocId.values()].sort((a, b) => String(a.pdfPath).localeCompare(String(b.pdfPath)))
+  }
+
+  /**
+   * 把刚索引完的条目状态写回各自笔记的「索引状态」块。
+   * 只改状态块、只碰已镜像的笔记；任何一篇失败都不影响其他篇。
+   * @returns {number} 实际更新的笔记数
+   */
+  function refreshNoteStatuses(records) {
+    const list = Array.isArray(records) ? records.filter(record => record && record.docId) : []
+    if (!list.length) return 0
+    let all = {}
+    try {
+      all = Object.fromEntries(readDocs(baseDir).map(doc => [doc.docId, doc]))
+    } catch {
+      all = {}
+    }
+    const suppTotal = new Map()
+    const suppDone = new Map()
+    for (const record of Object.values(all)) {
+      if (!record || !record.parentDocId) continue
+      suppTotal.set(record.parentDocId, (suppTotal.get(record.parentDocId) ?? 0) + 1)
+      if (record.fingerprint) suppDone.set(record.parentDocId, (suppDone.get(record.parentDocId) ?? 0) + 1)
+    }
+    const model = currentSettings().embedModel
+    let updated = 0
+    for (const record of list) {
+      const current = all[record.docId] ?? record
+      const notePath = current.notePath || record.notePath
+      if (!notePath) continue
+      try {
+        const section = renderIndexStatus(current, {
+          model,
+          suppDone: suppDone.get(record.docId) ?? 0,
+          suppTotal: suppTotal.get(record.docId) ?? 0,
+        })
+        if (updateNoteStatus(vaultPath, notePath, section).updated) updated += 1
+      } catch (error) {
+        logger.warn?.('[library] 写索引状态失败 ' + record.docId + '：' + String(error?.message || error))
+      }
+    }
+    return updated
   }
 
   /**
@@ -184,8 +466,13 @@ export function createLibraryController(options) {
       slot.release(claim.previous)
       return { ok: false, error: lock.error || '索引锁被占用', busy: slot.busy }
     }
+    clearStopSignal()
     beginProgress('index')
+    // 用户手动重新触发任务时，先清掉上一次遗留的待确认气泡；真正的决策由本次运行重新给出。
+    if (pendingDecision()) clearPendingDecision()
     let failure = null
+    let stopped = false
+    let waiting = false
     try {
       let docs = indexDocs()
       const only = text(input.only).trim()
@@ -207,27 +494,86 @@ export function createLibraryController(options) {
         force: input.force === true,
         // limit 交给 buildIndex 在"待办优先"排序之后截断，而不是先按目录顺序切片。
         limit: Number(input.limit) || 0,
+        // 「停止当前任务」：篇边界检查进程内信号；篇内由 python 查 stop.flag。
+        shouldStop: () => stopRequested,
+        // 用户在额度气泡里选了"是"时，本次任务临时改用 Ollama。
+        ocrProviderOverride,
+        // 每篇完成就更新它自己的「索引状态」块，长任务里笔记也能逐篇从
+        // "排队中"变成"已索引"，而不是等整轮几小时跑完才一起刷新。
+        onDocIndexed: record => {
+          const notePath = record?.notePath
+          if (!notePath) return
+          try {
+            const section = renderIndexStatus(record, { model: currentSettings().embedModel })
+            updateNoteStatus(vaultPath, notePath, section)
+          } catch (error) {
+            logger.warn?.('[library] 写索引状态失败 ' + String(record?.docId || '') + '：' + String(error?.message || error))
+          }
+        },
         onProgress: event => {
           trackProgress(event)
           if (typeof input.onProgress === 'function') input.onProgress(event)
         },
       })
       counters.indexRuns += 1
-      progress.update({
-        state: 'idle',
-        phase: 'done',
-        message: '完成：处理 ' + summary.processed + ' 篇，失败 ' + summary.failed + ' 篇',
-      })
-      return { ok: summary.failed === 0, ...summary }
+      stopped = summary.stopped === true
+      // MinerU 额度/Token 需要用户决定：停在篇边界等气泡，不记失败、不继续后面的篇。
+      if (summary.decision) {
+        waiting = true
+        const statusUpdated = refreshNoteStatuses(summary.indexedRecords ?? [])
+        const decision = setPendingDecision(summary.decision)
+        return { ok: true, waiting: true, decision, statusUpdated, ...summary }
+      }
+      // 主 PDF 之外的补充材料也入库（本阶段已确认要做）。失败只记日志，不拖垮主索引；
+      // 当前库里合格补充材料可能为 0，这条链路空跑也应无副作用。
+      let supplements = null
+      if (!stopped && input.supplementary !== false) {
+        try {
+          supplements = await buildSupplementaryIndex({
+            vault: vaultPath,
+            docs,
+            settings: currentSettings(),
+            runtime,
+            baseDir,
+            pythonExe: exe,
+            shouldStop: () => stopRequested,
+          })
+        } catch (error) {
+          supplements = { ok: false, error: String(error?.message || error) }
+          logger.warn?.('[library] 补充材料索引失败：' + String(error?.message || error))
+        }
+      }
+      // 补充材料阶段被停止同样算"任务被停止"，保留 interrupted 供恢复续跑。
+      if (!stopped && supplements && supplements.stopped === true) stopped = true
+      // 把状态写回笔记：先主条目（带上补充材料统计），再逐篇更新。
+      const statusUpdated = refreshNoteStatuses(summary.indexedRecords ?? [])
+      if (stopped) {
+        progress.update({
+          state: 'stopped',
+          phase: 'stopped',
+          message: '已停止：本轮处理 ' + summary.processed + '/' + summary.queueTotal + ' 篇；点『开始/继续任务』从缓存续跑',
+        })
+      } else {
+        clearInterrupted()
+        progress.update({
+          state: 'idle',
+          phase: 'done',
+          message: '完成：处理 ' + summary.processed + ' 篇，失败 ' + summary.failed + ' 篇',
+        })
+      }
+      return { ok: summary.failed === 0, ...summary, supplements, statusUpdated }
     } catch (error) {
       failure = error
       progress.update({ state: 'idle', phase: 'error', message: String(error?.message || error) })
       throw error
     } finally {
-      if (!failure) progress.update({ state: 'idle' })
+      if (!failure && !stopped && !waiting) progress.update({ state: 'idle' })
       progress.flush()
       releaseLock(libraryDir)
       slot.release(claim.previous)
+      clearStopSignal()
+      // 临时覆盖只对本次任务有效；用户没在设置里永久改成 Ollama。
+      ocrProviderOverride = null
     }
   }
 
@@ -239,6 +585,8 @@ export function createLibraryController(options) {
       slot.release(claim.previous)
       return { ok: false, error: MISSING_SERVICE_HINT }
     }
+    clearStopSignal()
+    let stopped = false
     try {
       const exe = await python()
       const current = state()
@@ -252,23 +600,58 @@ export function createLibraryController(options) {
         force: input.force === true,
         dryRun: input.dryRun === true,
         logger,
+        shouldStop: () => stopRequested,
+        // 笔记里的「索引状态」块要按 docs.jsonl 现值渲染；同步不重嵌，只读清单。
+        indexRecords: Object.fromEntries(readDocs(baseDir).map(doc => [doc.docId, doc])),
         writeState: next => updateState(libraryDir, next),
+        // 整表写回 docs：条目换主附件时旧键会被清掉，不留影子记录。
+        replaceDocs: docs => writeDocsMap(libraryDir, docs),
+        // 逐篇增量并入：中途停止也保留已镜像的进度，下次不会重新抽图。
+        mergeDocs: docs => updateState(libraryDir, { docs }),
       })
+      stopped = summary.stopped === true
+      // 镜像成功后先把元数据补进 docs.jsonl：既有向量不用重跑，检索引文立刻
+      // 从 `[[PDF 文件名]]` 升级成 `[[笔记]] · p.N · [@citekey]`。
+      let backfill = { updated: 0, missing: [] }
+      if (input.dryRun !== true) {
+        try {
+          backfill = backfillDocMetadata(baseDir, mirrorMetadataForBackfill(summary.docs))
+        } catch (error) {
+          logger.warn?.('[library] 元数据回填失败：' + String(error?.message || error))
+        }
+      }
       // 镜像变了就顺手把向量化跟上，用户不必记着还要单独点一次索引。
       // 这里必须走 reentrant：外层占着 'sync'，普通 claim 会被自己挡掉。
+      // dry_run 只算不改：绝不能因为它顺手启动真实的建索引任务。
       let indexed = null
-      if (summary.mirrored > 0 && input.index !== false) {
+      if (summary.mirrored > 0 && input.index !== false && input.dryRun !== true && summary.stopped !== true) {
         try {
           indexed = await runIndex({}, { reentrant: true })
         } catch (error) {
           indexed = { ok: false, error: String(error?.message || error) }
         }
       }
-      updateState(libraryDir, { lastRunAt: new Date().toISOString(), lastRunResult: { ok: summary.ok, synced: summary.mirrored, skipped: summary.unchanged, failed: summary.failed, seconds: summary.seconds } })
+      updateState(libraryDir, {
+        lastRunAt: new Date().toISOString(),
+        lastRunResult: {
+          ok: summary.ok,
+          total: summary.total,
+          synced: summary.mirrored,
+          skipped: summary.unchanged,
+          skippedNoPdf: summary.skippedNoPdf,
+          failed: summary.failed,
+          trashed: summary.trashed,
+          stopped: summary.stopped === true,
+          backfilled: backfill.updated,
+          seconds: summary.seconds,
+        },
+      })
       counters.syncs += 1
-      return { ok: summary.ok, ...summary, indexed }
+      if (!stopped) clearInterrupted()
+      return { ok: summary.ok, ...summary, backfill, indexed }
     } finally {
       slot.release(claim.previous)
+      clearStopSignal()
     }
   }
 
@@ -284,7 +667,7 @@ export function createLibraryController(options) {
     })
   }
 
-  return {
+  const controller = {
     get settings() {
       return currentSettings()
     },
@@ -307,13 +690,38 @@ export function createLibraryController(options) {
       return progress.current() ?? readProgress(libraryDir)
     },
     isPaused: () => state().paused === true,
+    /**
+     * 暂停 = 只停"由 Zotero 变更触发的自动同步"：watcher 抑制事件、恢复时补跑。
+     * 不中断正在跑的 OCR/向量化；要停当前任务用 stop()。
+     */
     pause() {
       const next = updateState(libraryDir, { paused: true, pausedAt: new Date().toISOString() })
       return next
     },
+    /** 恢复自动同步；被打断的建索引由调用方（面板/工具）按 state.interrupted 续跑。 */
     resume() {
       const next = updateState(libraryDir, { paused: false, pausedAt: null, pendingEvents: 0 })
       return next
+    },
+    /** 停止当前任务（篇内由 python 逐页/逐批检查 stop.flag，进度缓存保留）。 */
+    stop() {
+      return requestStop()
+    },
+    /** 当前待确认的 MinerU 决策（面板气泡用；持久化在 library-state.json）。 */
+    pendingDecision() {
+      return pendingDecision()
+    },
+    /** 面板/工具回答 MinerU 决策：true=本次任务改用 Ollama；false=停止并暂停同步。 */
+    respondToMineruDecision(useLocalOcr) {
+      return respondToMineruDecision(useLocalOcr)
+    },
+    /** MinerU 后端/Token/今日额度视图。 */
+    mineruStatus() {
+      return mineruStatus()
+    },
+    /** 测试 MinerU Token（提交官方 1 页演示 PDF，消耗 1 页额度）。 */
+    testMineruToken() {
+      return testMineruToken()
     },
     /** 事件入口：暂停时只累计次数，否则跑一次增量同步。 */
     async onEvent(event) {
@@ -331,6 +739,7 @@ export function createLibraryController(options) {
       return doctorReport({ settings: { ...currentSettings(), pythonExe: exe }, runtime, baseDir })
     },
   }
+  return controller
 }
 
 /** 阶段名的中文说法（面板与状态文本共用）。 */
@@ -344,8 +753,19 @@ export function phaseLabel(phase) {
     'extract:reuse': '复用页面缓存',
     chunk: '分块',
     embed: '向量化',
+    'embed:chunk': '向量化',
+    supplement: '补充材料',
+    'mineru:plan': 'MinerU 规划页段',
+    'mineru:upload': 'MinerU 上传',
+    'mineru:wait': 'MinerU 解析等待',
+    'mineru:collect': 'MinerU 收集结果',
+    'mineru:merge': 'MinerU 合并页码',
+    'mineru:decision': '等待确认',
+    'mineru:upload:request': 'MinerU 申请上传',
     skip: '跳过（无变化）',
     done: '已完成',
+    stopped: '已停止',
+    'extract:progress': '扫描页面',
     error: '出错',
   }
   return table[String(phase ?? '')] ?? String(phase ?? '')
@@ -360,13 +780,16 @@ export function describeProgress(progress, busy = null) {
   const p = progress && typeof progress === 'object' ? progress : null
   if (!p || !p.docId) return busy ? '当前任务：' + busy : '空闲'
   const head = [String(p.title || ''), String(p.docId)].filter(Boolean).join('（') + (p.title ? '）' : '')
-  const queue = Number(p.docIndex) > 0 ? ' 第 ' + p.docIndex + '/' + (Number(p.docTotal) || '?') + ' 篇' : ''
+  const queue = Number(p.queueTotal) > 0
+    ? ' 待办第 ' + (Number(p.queueIndex) || 0) + '/' + p.queueTotal + ' 篇'
+    : (Number(p.docIndex) > 0 ? ' 第 ' + p.docIndex + '/' + (Number(p.docTotal) || '?') + ' 篇' : '')
   const pages = p.pages && typeof p.pages === 'object' ? p.pages : {}
   const page = Number(pages.done) > 0 && Number(pages.total) > 0 ? '，第 ' + pages.done + '/' + pages.total + ' 页' : ''
-  const phase = p.phase === 'done' ? '' : phaseLabel(p.phase)
+  const phase = p.phase === 'done' || p.phase === 'stopped' ? '' : phaseLabel(p.phase)
   const prefix = p.state === 'running'
     ? '正在处理'
-    : p.phase === 'error' ? '上次失败' : p.phase === 'done' ? '上次完成' : '上次停在'
+    : p.state === 'waiting-user' ? '等待确认'
+      : p.state === 'stopped' ? '已停止（可续跑）' : p.state === 'paused' ? '已暂停' : p.phase === 'error' ? '上次失败' : p.phase === 'done' ? '上次完成' : '上次停在'
   return prefix + '：' + head + queue + page + (phase ? '，' + phase : '')
 }
 
@@ -378,19 +801,54 @@ export function formatStatus(controller) {
   const indexed = docs.filter(doc => doc.fingerprint).length
   const stats = ocrSummary(controller.libraryDir, docs)
   const progress = typeof controller.progress === 'function' ? controller.progress() : null
+  let totalDocs = indexed
+  try {
+    const found = typeof controller.indexDocs === 'function' ? controller.indexDocs() : []
+    if (Array.isArray(found)) totalDocs = found.length
+  } catch {
+    // 发现失败时退化为"已索引数"，不阻断状态输出
+  }
+  const pendingOcrDocs = stats.pendingDocs
+  const notIndexed = Math.max(0, totalDocs - indexed)
+  const remaining = notIndexed + pendingOcrDocs
+  let mirrorDocs = 0
+  try {
+    mirrorDocs = Object.values(current.docs ?? {}).filter(record => record && (record.mainPdf || record.hasPdf !== false)).length
+  } catch {
+    mirrorDocs = 0
+  }
+  let mineruLine = ''
+  try {
+    const mineru = typeof controller.mineruStatus === 'function' ? controller.mineruStatus() : null
+    if (mineru) {
+      mineruLine = 'MinerU：后端 ' + String(mineru.provider || '') + ' · Token ' + (mineru.tokenSet ? '已配置' : '未配置')
+        + (mineru.tokenExpiresAt ? '（' + String(mineru.tokenExpiresAt).slice(0, 10) + ' 到期）' : '')
+        + ' · 今日 ' + mineru.pagesToday + '/' + mineru.dailyPageLimit + ' 页，剩余 ' + mineru.remainingPages + ' 页'
+        + (mineru.waiting ? ' · **等待确认：是否改用 Ollama**' : '')
+    }
+  } catch {
+    mineruLine = ''
+  }
   const rows = [
     '状态：' + describeState(current),
     '库：' + controller.vaultPath,
     'Zotero：' + (controller.settings.zoteroDataDir || '未发现'),
     '向量目录：' + controller.baseDir,
     '模型：OCR ' + controller.settings.ocrModel + ' · 嵌入 ' + controller.settings.embedModel,
+    mineruLine,
     '索引：' + (indexes.length
       ? indexes.map(item => item.name + '（' + item.count + ' 块，' + Math.round(item.bytes / 1048576) + ' MB）').join('；')
       : '尚未建立'),
-    '文献：已索引 ' + indexed + '/' + docs.length + ' 篇；无文本层待 OCR ' + stats.pendingPages + ' 页（已处理 ' + stats.donePages + ' 页）',
+    '队列：全库 ' + totalDocs + ' 篇，已索引 ' + indexed + ' 篇，待处理 ' + remaining + ' 篇'
+      + '（未索引 ' + notIndexed + ' + 待 OCR ' + pendingOcrDocs + '）；待 OCR ' + stats.pendingPages + ' 页'
+      + '（已处理 ' + stats.donePages + ' 页）',
+    '镜像：02Literature 已镜像 ' + mirrorDocs + ' 篇' + (remaining > mirrorDocs ? '，还差 ' + (remaining - mirrorDocs) + ' 篇待镜像' : ''),
     '当前：' + describeProgress(progress, controller.busy),
     '触发：文件事件驱动' + (controller.settings.autoSyncOnStart ? '，加载时补跑一次' : '，加载时不补跑') + '；累计事件 ' + controller.counters.events + ' 次',
   ]
+  if (current.interrupted && typeof current.interrupted === 'object') {
+    rows.push('被打断的任务：' + String(current.interrupted.action || '') + '（恢复自动同步时会自动续跑，或用『开始/继续任务』）')
+  }
   if (stats.failedPages > 0 || stats.givenUpPages > 0) {
     rows.push('OCR 失败页：最近一轮 ' + stats.failedPages + ' 页待重试，另有 ' + stats.givenUpPages + ' 页已放弃（连续 3 次失败）')
   }
@@ -461,6 +919,11 @@ export function registerLibrary(controller, ctx) {
       },
       async execute(args) {
         const result = await controller.runIndex({ only: args.only, limit: args.limit, force: args.force })
+        if (result?.waiting) {
+          const decision = result.decision || {}
+          return 'MinerU 需要确认：' + String(decision.message || '额度或 Token 不足')
+            + '\n请在「Obsidian 文献库」面板的确认气泡里选“是（改用本地 Ollama）”或“否（停止并暂停同步）”。'
+        }
         if (!result?.ok && result?.error) return '索引失败：' + result.error
         return bullet([
           '处理 ' + result.processed + ' 篇，跳过 ' + result.skipped + ' 篇，失败 ' + result.failed + ' 篇',
@@ -495,17 +958,17 @@ export function registerLibrary(controller, ctx) {
 
     push(tools.register(makeTool({
       name: 'lit_pause',
-      description: '暂停由 Zotero 变更触发的自动更新。暂停期间的变更只累计计数，不改动知识库。',
+      description: '暂停由 Zotero 变更触发的自动同步（不中断正在跑的 OCR/向量化；要停当前任务用 lit_stop）。暂停期间的变更只累计计数，不改动知识库。',
       parameters: { type: 'object', properties: {} },
       async execute() {
         const next = controller.pause()
-        return '已暂停。' + describeState(next) + '。恢复用 lit_resume。'
+        return '已暂停自动同步。' + describeState(next) + '。恢复用 lit_resume。'
       },
     })))
 
     push(tools.register(makeTool({
       name: 'lit_resume',
-      description: '恢复自动更新，并立即把暂停期间累积的变更同步一次。',
+      description: '恢复自动同步；若上次被打断的是建索引会自动续跑，否则只补同步积压的变更。',
       parameters: {
         type: 'object',
         properties: { sync_now: { type: 'boolean', description: '是否立刻同步一次，默认是。' } },
@@ -513,11 +976,33 @@ export function registerLibrary(controller, ctx) {
       async execute(args) {
         const before = controller.state()
         const pending = Number(before.pendingEvents) || 0
+        const interrupted = before.interrupted && typeof before.interrupted === 'object' ? before.interrupted : null
         controller.resume()
-        if (args.sync_now === false || pending === 0) return '已恢复。暂停期间累计 ' + pending + ' 次变更。'
-        const result = await controller.runSync({})
-        if (!result?.ok && result?.error) return '已恢复，但补跑同步失败：' + result.error
-        return '已恢复，补跑完成：写入/更新 ' + result.mirrored + ' 条，失败 ' + result.failed + ' 条。'
+        if (args.sync_now === false) return '已恢复自动同步。暂停期间累计 ' + pending + ' 次变更。'
+        if (pending > 0) {
+          const result = await controller.runSync({})
+          if (!result?.ok && result?.error) return '已恢复，但补跑同步失败：' + result.error
+          return '已恢复，补跑完成：写入/更新 ' + result.mirrored + ' 条，失败 ' + result.failed + ' 条。'
+        }
+        if (interrupted?.action === 'index') {
+          if (controller.busy) return '已恢复自动同步；当前有任务在跑，稍后点『开始/继续任务』。'
+          const result = await controller.runIndex({})
+          if (result?.stopped) return '已恢复，续跑再次被停止：处理 ' + result.processed + '/' + result.queueTotal + ' 篇。'
+          if (!result?.ok && result?.error) return '已恢复，但续跑建索引失败：' + result.error
+          return '已恢复，续跑建索引完成：处理 ' + result.processed + ' 篇，新增 ' + result.chunks + ' 块。'
+        }
+        return '已恢复自动同步。暂停期间累计 ' + pending + ' 次变更。'
+      },
+    })))
+
+    push(tools.register(makeTool({
+      name: 'lit_stop',
+      description: '停止当前正在跑的同步/建索引任务（逐页/逐批在边界停下，已完成的 OCR 缓存与进度保留，随时可续跑）。这是停止任务，不是暂停自动同步。',
+      parameters: { type: 'object', properties: {} },
+      async execute() {
+        const result = controller.stop()
+        if (result?.stopped === false) return '当前没有任务在跑。'
+        return '正在停止当前任务（' + String(result?.busy ?? '') + '）：当前页/当前批完成后结束，已完成进度已缓存；点『开始/继续任务』或 lit_index 可续跑。'
       },
     })))
 
@@ -538,13 +1023,23 @@ export function registerLibrary(controller, ctx) {
 
     push(tools.register(makeTool({
       name: 'lit_doctor',
-      description: '自检：python 解释器、Ollama 服务与模型、向量索引、运行期目录、版面模型权重。缺什么会明确报出来。',
+      description: '自检：python 解释器、Ollama 服务与模型、MinerU Token/额度、向量索引、运行期目录、版面模型权重。缺什么会明确报出来。',
       parameters: { type: 'object', properties: {} },
       async execute() {
         const checks = await controller.doctor()
+        let mineruLine = ''
+        try {
+          const mineru = controller.mineruStatus()
+          mineruLine = (mineru.tokenSet || mineru.enabled ? '✅' : '⚠️') + ' MinerU：后端 ' + String(mineru.provider || '') + ' · Token ' + (mineru.tokenSet ? '已配置' : '未配置')
+            + (mineru.tokenExpiresAt ? '（' + String(mineru.tokenExpiresAt).slice(0, 10) + ' 到期）' : '')
+            + ' · 今日 ' + mineru.pagesToday + '/' + mineru.dailyPageLimit + ' 页，剩余 ' + mineru.remainingPages + ' 页'
+        } catch {
+          mineruLine = '⚠️ MinerU：状态读取失败'
+        }
         const rows = [
           (checks.python.ok ? '✅' : '❌') + ' python：' + (checks.python.pythonExe || '未找到') + (checks.python.error ? '（' + checks.python.error + '）' : ''),
           (checks.ollama.ok ? '✅' : '❌') + ' Ollama：' + checks.ollama.baseUrl + ' · 视觉 ' + (checks.ollama.vision.join('、') || '无') + ' · 嵌入 ' + (checks.ollama.embedding.join('、') || '无') + (checks.ollama.error ? '（' + checks.ollama.error + '）' : ''),
+          mineruLine,
           (checks.index.ok ? '✅' : '⚠️') + ' 索引：' + (checks.index.dirs.length ? checks.index.dirs.map(item => item.name + '=' + item.count + '块').join('、') : checks.index.error || '无'),
           (checks.runtime.ok ? '✅' : '❌') + ' 运行期目录：' + checks.runtime.dir,
           (checks.layoutModel.ok ? '✅' : '⚠️') + ' 版面模型：' + (checks.layoutModel.path || '未配置（扫描页图片检测会退化）') + (checks.layoutModel.error ? '（' + checks.layoutModel.error + '）' : ''),
@@ -568,8 +1063,8 @@ export function registerLibrary(controller, ctx) {
     try {
       push(commands.register({
         name: 'lit',
-        description: '文献库：/lit status|sync|index|search <词>|models|doctor|pause|resume',
-        input: { hint: 'status | sync | index | search <关键词> | models | doctor | pause | resume' },
+        description: '文献库：/lit status|sync|index|search <词>|models|doctor|pause|resume|stop',
+        input: { hint: 'status | sync | index | search <关键词> | models | doctor | pause | resume | stop' },
         async handler(invocation) {
           try {
             if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消' }
@@ -620,10 +1115,27 @@ async function runSubcommand(controller, sub, arg) {
     }
     case 'pause':
       return ok(describeState(controller.pause()))
+    case 'stop': {
+      const result = controller.stop()
+      return ok(result?.stopped === false
+        ? '当前没有任务在跑'
+        : '正在停止当前任务（' + String(result?.busy ?? '') + '）：当前页/当前批完成后结束，已完成进度已缓存')
+    }
     case 'resume': {
+      const before = controller.state()
+      const interrupted = before.interrupted && typeof before.interrupted === 'object' ? before.interrupted : null
       controller.resume()
-      const result = await controller.runSync({})
-      return ok(result?.ok === false ? '已恢复，同步失败：' + (result.error || '') : '已恢复并同步：更新 ' + (result.mirrored ?? 0) + ' 条')
+      if (Number(before.pendingEvents) > 0) {
+        const result = await controller.runSync({})
+        return ok(result?.ok === false ? '已恢复，同步失败：' + (result.error || '') : '已恢复并同步：更新 ' + (result.mirrored ?? 0) + ' 条')
+      }
+      if (interrupted?.action === 'index') {
+        const result = await controller.runIndex({})
+        return ok(result?.ok === false && result.error
+          ? '已恢复，续跑失败：' + result.error
+          : '已恢复，续跑：处理 ' + result.processed + ' 篇，新增 ' + result.chunks + ' 块')
+      }
+      return ok('已恢复自动同步')
     }
     case 'sync': {
       const result = await controller.runSync({ force: arg.includes('force') })
@@ -631,6 +1143,10 @@ async function runSubcommand(controller, sub, arg) {
     }
     case 'index': {
       const result = await controller.runIndex({ force: arg.includes('force') })
+      if (result?.waiting) {
+        return ok('MinerU 需要确认：' + String(result.decision?.message || '额度或 Token 不足')
+          + '\n请在「Obsidian 文献库」面板的确认气泡里选择继续方式。')
+      }
       return ok(result?.ok === false && result.error ? '索引失败：' + result.error : '索引：处理 ' + result.processed + ' 篇，失败 ' + result.failed + ' 篇，新增 ' + result.chunks + ' 块')
     }
     case 'search': {
@@ -640,7 +1156,7 @@ async function runSubcommand(controller, sub, arg) {
       return ok(result.hits.map(hit => hit.citation + '\n' + String(hit.text).replace(/\s+/g, ' ').slice(0, 200)).join('\n\n') || '没有命中')
     }
     default:
-      return { kind: 'error', text: '未知子命令：' + sub + '（可用 status/sync/index/search/models/doctor/pause/resume）' }
+      return { kind: 'error', text: '未知子命令：' + sub + '（可用 status/sync/index/search/models/doctor/pause/resume/stop）' }
   }
 }
 

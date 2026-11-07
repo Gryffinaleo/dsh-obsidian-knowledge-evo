@@ -63,13 +63,22 @@ def load_docs(base: str, index: str) -> dict[str, dict]:
 
 
 def citation_of(doc: dict, page: int) -> str:
-    """`[[note]] · p.N · [@citekey]`, dropping whatever is not known yet."""
+    """`[[note]] · p.N · [@citekey]`, dropping whatever is not known yet.
+
+    Supplementary materials (docs with `parentDocId`) cite the parent note and
+    mark themselves as `补充材料 NN`, so a hit is never mistaken for the paper
+    body and still opens the same note.
+    """
     target = (doc.get("notePath") or "").strip()
     if target.endswith(".md"):
         target = target[:-3]
     if not target:
         target = (doc.get("pdfStem") or doc.get("docId") or "").strip()
     parts = ["[[%s]]" % target] if target else []
+    supp = doc.get("supplementary")
+    if doc.get("parentDocId") and isinstance(supp, dict):
+        num = supp.get("num")
+        parts.append("补充材料 %02d" % num if isinstance(num, int) else "补充材料")
     if page:
         parts.append("p.%d" % page)
     if doc.get("citekey"):

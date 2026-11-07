@@ -156,15 +156,16 @@ test('markEvent：未暂停时只更新 lastEventAt', () => {
   assert.equal(state.lastEventAt, null)
 })
 
-test('describeState：暂停与正常两种中文描述', () => {
+test('describeState：暂停自动同步与正常两种中文描述', () => {
   const paused = emptyState()
   paused.paused = true
   paused.pendingEvents = 3
-  assert.equal(describeState(paused), '已暂停（待处理 3 次变更）')
+  assert.match(describeState(paused), /^已暂停自动同步（待处理 3 次变更/)
+  assert.match(describeState(paused), /停止当前任务/)
 
   const running = emptyState()
   running.lastRunAt = '2025-11-04T10:00:00'
-  assert.equal(describeState(running), '运行中，上次同步 2025-11-04T10:00:00')
+  assert.equal(describeState(running), '自动同步已开启，上次同步 2025-11-04T10:00:00')
 
-  assert.match(describeState(emptyState()), /^运行中/)
+  assert.match(describeState(emptyState()), /^自动同步已开启/)
 })

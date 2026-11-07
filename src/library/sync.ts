@@ -29,6 +29,7 @@ import {
   supplementaryPath,
 } from './naming.js'
 import { ensureRuntime, runJson, runtimePaths, scriptPath } from './pipeline.js'
+import { mergeStatusBlock, renderIndexStatus } from './note-status.js'
 import { pdfInStorage, refKey, storageFiles } from './zotero.js'
 
 export const MANAGED_BEGIN = '<!-- ls:begin -->'
@@ -187,10 +188,30 @@ export function recordFiles(record) {
 /**
  * 镜像一篇文献。返回写进 state.docs 的记录；不负责索引（调用方拿 doc 去 buildIndex）。
  */
-export async function mirrorItem(input) {
-  const { detail, settings, vault, pythonExe, force = false, previous = null, dryRun = false, logger } = input
-  const docId = refKey(detail?.ref)
-  if (!docId) throw new Error('条目 ref 里取不到 key')
+/**
+ * figures.py 的命令行参数。
+ *
+ * `--fallback-page` 只对"需要整页图"的库打开：扫描版 PDF 没有内嵌图片，开了它
+ * 等于每页存一张 150dpi 整页 PNG（371 篇能到 GB 级、单篇镜像从秒级拖到分钟级）。
+ * 抽出来单独导出，便于单测这个开关，不用真的跑 python。
+ */
+export function figureCommand(settings, pdfAbs, outDirAbs) {
+  const safe = settings && typeof settings === 'object' ? settings : {}
+  return [
+    '--pdf', pdfAbs,
+    '--out-dir', outDirAbs,
+    '--dpi', String(safe.ocrDpi ?? 150),
+    ...(safe.figurePageFallback === true ? ['--fallback-page'] : []),
+    ...(safe.figureCaptions === true ? ['--captions'] : []),
+    ...(safe.layoutModelPath ? ['--layout-model', safe.layoutModelPath] : []),
+  ]
+}
+
+export async function mirrorItem(input) {  const { detail, settings, vault, pythonExe, force = false, previous = null, dryRun = false, logger, indexRecords = {} } = input
+  // 条目身份与附件身份分开：itemKey 稳定、用来识别"同一条目"，docId 用主附件
+  // key（storage 目录名），与 docs.jsonl / 既有向量索引保持同一口径。
+  const itemKey = refKey(detail?.ref)
+  if (!itemKey) throw new Error('条目 ref 里取不到 key')
   const zoteroDataDir = settings.zoteroDataDir
   const itemType = detail.itemType ?? ''
   const zone = zoneForItemType(itemType)
@@ -227,8 +248,10 @@ export async function mirrorItem(input) {
       break
     }
   }
+  const docId = mainKey || itemKey
+  const indexRecord = indexRecords && typeof indexRecords === 'object' ? indexRecords[docId] ?? null : null
   if (!mainFile) {
-    return { docId, skipped: true, reason: '没有可用的 PDF 附件', ...fields }
+    return { docId: itemKey, itemKey, mainKey: '', skipped: true, reason: '没有可用的 PDF 附件', ...fields }
   }
 
   const attachments = storageFiles(zoteroDataDir, mainKey).map(fileName => ({ fileName }))
@@ -248,21 +271,40 @@ export async function mirrorItem(input) {
     }
   }
 
-  // 图片：已抽过就复用，除非强制重抽。
+  // 先写笔记（元数据 + 索引状态），再抽图片/补充材料：每条笔记在同步过程中尽快
+  // 出现，不会被 figures.py 的耗时拖住。图片与补充材料抽完后同一函数会再写一次。
+  let noteWritten = false
   let figures = Array.isArray(previous?.figures) ? previous.figures : []
+  let supplementary = Array.isArray(previous?.supplementary) ? previous.supplementary : []
+  const renderStatus = () => renderIndexStatus(indexRecord, { model: settings.embedModel })
+  const writeNote = nextFields => {
+    const noteAbs = join(vault, noteRel)
+    const existingNote = readIfExists(noteAbs)
+    const body = existingNote === null
+      ? renderNote(nextFields, noteStem)
+      : mergeManaged(existingNote, managedSection(nextFields)).content
+    const withStatus = mergeStatusBlock(body, renderStatus()).content
+    if (dryRun) return
+    if (existingNote !== null && existingNote === withStatus) return
+    writeAtomic(noteAbs, withStatus)
+    noteWritten = true
+  }
+  fields.figures = figures
+  fields.supplementary = supplementary
+  writeNote(fields)
+
+  // 图片：已抽过就复用，除非强制重抽。
   if (!figures.length || force) {
     if (dryRun) {
       figures = []
     } else {
       const outDirAbs = join(vault, figuresDirRel)
       ensureDir(outDirAbs)
-      const result = await runJson(pythonExe, scriptPath('figures.py'), [
-        '--pdf', join(zoteroDataDir, 'storage', mainKey, mainFile),
-        '--out-dir', outDirAbs,
-        '--dpi', String(settings.ocrDpi ?? 150),
-        '--fallback-page',
-        ...(settings.layoutModelPath ? ['--layout-model', settings.layoutModelPath] : []),
-      ], { timeoutMs: 30 * 60 * 1000 })
+      const result = await runJson(pythonExe, scriptPath('figures.py'), figureCommand(
+        settings,
+        join(zoteroDataDir, 'storage', mainKey, mainFile),
+        outDirAbs,
+      ), { timeoutMs: 30 * 60 * 1000 })
       figures = (result.figures ?? []).map(figure => ({
         rel: figurePath({ zone, noteStem, file: figure.file }),
         page: Number(figure.page) || 0,
@@ -275,7 +317,7 @@ export async function mirrorItem(input) {
   }
 
   // 补充材料：文本类原样复制；PDF 抽文本层渲染成 Markdown；视频完全跳过。再没有别的类型。
-  const supplementary = []
+  const collectedSupplementary = []
   for (const entry of plan.supplementary) {
     if (isVideo(entry.fileName)) continue
     const sourceAbs = join(zoteroDataDir, 'storage', mainKey, entry.fileName)
@@ -286,7 +328,7 @@ export async function mirrorItem(input) {
         ensureDir(dirname(join(vault, rel)))
         copyFileSync(sourceAbs, join(vault, rel))
       }
-      supplementary.push({ rel, kind: 'copy', source: entry.fileName })
+      collectedSupplementary.push({ rel, kind: 'copy', source: entry.fileName })
     } else if (isPdf(entry.fileName)) {
       const rel = supplementaryPath(entry.name.replace(/\.pdf$/i, '.md'))
       if (!dryRun && (!existsSync(join(vault, rel)) || force)) {
@@ -306,24 +348,18 @@ export async function mirrorItem(input) {
           logger.warn?.('[library] 补充材料 ' + entry.fileName + ' 有 ' + extracted.needsOcr + ' 页没有文本层（补充材料不跑 OCR）')
         }
       }
-      supplementary.push({ rel, kind: 'parse', source: entry.fileName })
+      collectedSupplementary.push({ rel, kind: 'parse', source: entry.fileName })
     }
   }
+  supplementary = collectedSupplementary
 
   fields.figures = figures
   fields.supplementary = supplementary
-  const section = managedSection(fields)
-  const noteAbs = join(vault, noteRel)
-  const existing = readIfExists(noteAbs)
-  const merged = existing === null ? { content: renderNote(fields, noteStem), changed: true } : mergeManaged(existing, section)
-  let noteWritten = false
-  if (!dryRun && merged.changed) {
-    writeAtomic(noteAbs, merged.content)
-    noteWritten = true
-  }
+  writeNote(fields)
 
   return {
     docId,
+    itemKey,
     ...fields,
     notePath: noteRel,
     noteStem,
@@ -341,13 +377,29 @@ export async function mirrorItem(input) {
 }
 
 /**
+ * 在 `state.docs` 里找同一条目的上一次镜像记录。
+ *
+ * 键是主附件 key；条目换过附件时键会变，所以先用 mainKey 精确命中，
+ * 再按 itemKey 线性兜底（记录里会存 itemKey）。找不到返回 null。
+ */
+export function previousRecordFor(docs, itemKey, mainKey = '') {
+  const map = docs && typeof docs === 'object' && !Array.isArray(docs) ? docs : {}
+  if (mainKey && map[mainKey]) return map[mainKey]
+  if (itemKey && map[itemKey]) return map[itemKey]
+  for (const record of Object.values(map)) {
+    if (record && typeof record === 'object' && itemKey && record.itemKey === itemKey) return record
+  }
+  return null
+}
+
+/**
  * 全库镜像：逐条比对、写入、回收已消失的条目。
  * @returns {Promise<object>} 统计
  */
 export async function syncLibrary(input) {
-  const { reader, settings, vault, state, libraryDir, pythonExe, onProgress, shouldStop, logger, dryRun = false, force = false, writeState } = input
+  const { reader, settings, vault, state, libraryDir, pythonExe, onProgress, shouldStop, logger, dryRun = false, force = false, writeState, replaceDocs, mergeDocs, indexRecords = {}, mirrorItemImpl = mirrorItem } = input
   const started = Date.now()
-  const summary = { total: 0, mirrored: 0, unchanged: 0, skipped: 0, trashed: 0, failed: 0, errors: [], docs: {}, seconds: 0 }
+  const summary = { total: 0, mirrored: 0, unchanged: 0, skipped: 0, skippedNoPdf: 0, trashed: 0, failed: 0, errors: [], docs: {}, seconds: 0 }
   const live = new Set()
   let offset = 0
   const PAGE = 100
@@ -361,41 +413,63 @@ export async function syncLibrary(input) {
     summary.total = Math.max(summary.total, page.total || 0)
     if (!page.items.length) break
     for (const row of page.items) {
-      if (typeof shouldStop === 'function' && shouldStop()) break
-      const docId = refKey(row.ref)
-      if (!docId) continue
-      live.add(docId)
+      if (typeof shouldStop === 'function' && shouldStop()) {
+        // 页内被停止也要打标：否则 len 不完整却可能走到整表替换，把没扫到的
+        // 条目从 state.docs 里抹掉。
+        summary.stopped = true
+        break
+      }
+      const itemKey = refKey(row.ref)
+      if (!itemKey) continue
+      live.add(itemKey)
       try {
-        const previous = state.docs?.[docId] ?? null
+        const previous = previousRecordFor(state.docs, itemKey)
         const detail = await reader.itemDetail(row.ref)
-        const record = await mirrorItem({ detail, settings, vault, pythonExe, force, previous, dryRun, logger })
+        const record = await mirrorItemImpl({ detail, settings, vault, pythonExe, force, previous, dryRun, logger, indexRecords })
+        const recordKey = record.docId || itemKey
+        live.add(recordKey)
         if (record.skipped) {
           summary.skipped += 1
+          summary.skippedNoPdf += 1
         } else if (record.noteWritten || record.moved || !previous) {
           summary.mirrored += 1
         } else {
           summary.unchanged += 1
         }
-        summary.docs[docId] = {
+        summary.docs[recordKey] = {
           ...(previous ?? {}),
+          itemKey,
           citekey: record.citekey ?? previous?.citekey ?? '',
           title: record.title ?? previous?.title ?? '',
           author: (record.authors ?? []).join('; ') || previous?.author || '',
           year: record.year ?? previous?.year ?? '',
+          hasPdf: record.skipped !== true,
           mainPdf: record.pdfPath ?? previous?.mainPdf ?? '',
+          pdfStem: record.pdfStem ?? previous?.pdfStem ?? '',
           notePath: record.notePath ?? previous?.notePath ?? '',
           figures: record.figures ?? previous?.figures ?? [],
           supplementary: record.supplementary ?? previous?.supplementary ?? [],
           updatedAt: new Date().toISOString(),
           reason: record.reason ?? '',
         }
-        if (typeof onProgress === 'function') onProgress({ docId, phase: record.skipped ? 'skip' : 'mirror', notePath: record.notePath ?? '' })
+        // 每篇镜像完立刻把这一条并进 state.docs：中途点「停止」或进程退出时，
+        // 已完成的篇目不会白做（旧实现只在整轮成功结束时整表写回，一停就归零，
+        // 下次又从头抽图）。整表替换仍在扫描完整结束后做，负责清理换主附件的旧键。
+        if (!dryRun && typeof mergeDocs === 'function') {
+          try {
+            mergeDocs({ [recordKey]: summary.docs[recordKey] })
+          } catch (error) {
+            if (logger) logger.warn?.('[library] 镜像进度落盘失败 ' + recordKey + '：' + String(error?.message || error))
+          }
+        }
+        if (typeof onProgress === 'function') onProgress({ docId: recordKey, phase: record.skipped ? 'skip' : 'mirror', notePath: record.notePath ?? '' })
       } catch (error) {
         summary.failed += 1
-        summary.errors.push({ docId, error: String(error?.message || error) })
-        if (logger) logger.warn?.('[library] 镜像失败 ' + docId + '：' + String(error?.message || error))
+        summary.errors.push({ docId: itemKey, error: String(error?.message || error) })
+        if (logger) logger.warn?.('[library] 镜像失败 ' + itemKey + '：' + String(error?.message || error))
       }
     }
+    if (summary.stopped === true) break
     if (page.nextOffset === null || page.nextOffset === undefined) break
     offset = page.nextOffset
   }
@@ -403,16 +477,21 @@ export async function syncLibrary(input) {
   // 回收：状态里有、这次全库扫描没再出现的条目。
   for (const [docId, record] of Object.entries(state.docs ?? {})) {
     if (live.has(docId)) continue
+    if (record?.itemKey && live.has(record.itemKey)) continue
     if (typeof shouldStop === 'function' && shouldStop()) break
     for (const rel of recordFiles(record)) {
       if (dryRun) continue
       if (moveToTrash(vault, rel)) summary.trashed += 1
     }
-    if (!dryRun && typeof writeState === 'function') {
-      const next = { ...(state.docs ?? {}) }
-      delete next[docId]
-      writeState(libraryDir, { ...state, docs: next })
-    }
+  }
+
+  // 整表写回：扫描过的条目都在 summary.docs 里，没扫描到的不在其中。
+  // 用整表替换而不是增量合并，才能顺带清掉"换了主附件"留下的旧键。
+  // 被停止的那次扫描不完整，绝不能整表覆盖，否则会把还没扫到的条目全删掉。
+  if (!dryRun && summary.stopped !== true && typeof replaceDocs === 'function') {
+    replaceDocs(summary.docs)
+  } else if (!dryRun && summary.stopped !== true && typeof writeState === 'function') {
+    writeState(libraryDir, { ...state, docs: summary.docs })
   }
 
   summary.seconds = Math.round((Date.now() - started) / 1000)

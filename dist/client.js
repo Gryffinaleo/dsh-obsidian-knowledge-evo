@@ -26,41 +26,73 @@
       var ROUTE = 'api/obsidian-knowledge-evo/'
       var TAB_ID = 'obsidian-knowledge-evo:library'
       var POLL_MS = 3000
+      // 任何一次请求都不能无限期挂着：HTTP 不返回时按钮会永远停在"处理中"，
+      // 用户会以为点击没反应。超时后抛错、清掉 pending，界面恢复可点。
+      var POST_TIMEOUT_MS = 20000
 
       // The locale service is late-mounted relative to some renders; keep the
       // last one seen at apply time so components can bind without props.t.
       var localeSvc = null
+      // betterSidebar 服务（可选）：额度确认气泡出现时用它把「Obsidian 文献库」页切到前台。
+      var sidebarSvc = null
 
       var DICT = {
         zh: {
-          'panel.title': '文献库',
-          'panel.description': '索引进度、OCR 队列与同步状态；可暂停或恢复自动更新。',
+          'panel.title': 'Obsidian 文献库',
+          'panel.description': 'Obsidian 镜像笔记、OCR 队列与向量索引进度；这里的「暂停」只停自动同步。',
           'status.running': '运行中',
-          'status.paused': '已暂停',
+          'status.paused': '已暂停自动同步',
           'status.idle': '空闲',
+          'status.stopped': '已停止',
+          'status.waiting': '等待确认',
           'loading': '正在读取状态…',
           'error.load': '读取状态失败：{msg}',
           'error.retry': '重试',
           'kpi.docs': '已索引文献',
+          'kpi.totalDocs': '全库文献',
           'kpi.pages': '页数',
           'kpi.chunks': '向量块',
           'kpi.size': '索引体积',
           'kpi.pendingDocs': '待 OCR 文献',
+          'kpi.remainingDocs': '待处理文献',
+          'kpi.indexedSub': '已索引 {n} 篇',
+          'kpi.mirrorSub': '已镜像 {n} / 共 {total} 篇',
+          'kpi.indexedRatio': '已索引 {n} / 共 {total} 篇',
+          'kpi.mirrorRatio': '已镜像 {n} / 共 {total} 篇',
+          'queue.title': '处理队列',
+          'queue.remaining': '待处理',
+          'queue.remainingValue': '{n} 篇',
+          'queue.pendingOcr': '待 OCR',
+          'queue.pendingOcrValue': '{docs} 篇 / {pages} 页',
+          'queue.notIndexed': '尚未索引',
+          'queue.notIndexedValue': '{n} 篇',
+          'queue.eta': 'OCR 预计剩余',
+          'queue.mirrorOk': '02Literature 已镜像 {n} / 共 {total} 篇',
+          'queue.mirrorNoPdf': '{n} 篇条目没有可用 PDF，已跳过镜像（不是待办）',
+          'queue.mirrorMissing': '02Literature 还没有笔记：{n} 篇待镜像 —— 点『开始/继续任务』后逐篇出现',
+          'queue.totalLine': '全库 {total} 篇 · 已索引 {indexed}/{total} 篇 · 已镜像 {mirror}/{mirrorTotal} 篇',
           'ocr.title': 'OCR 进度',
           'ocr.pending': '待处理页',
           'ocr.done': '已完成页',
           'ocr.rate': '速率',
+          'ocr.rate.lastPage': '最近一页耗时',
+          'ocr.rate.runAvg': '本次运行平均',
           'ocr.eta': '预计剩余',
           'ocr.unknown': '未知',
-          'ocr.notRunning': 'OCR 未在运行 —— 点『立即建索引（补 OCR）』拉起',
+          'ocr.notRunning': 'OCR 未在运行 —— 点『开始/继续任务』拉起',
           'ocr.live': '最近推进 {time} · 约 {rate} 页/小时',
           'ocr.liveUnknown': '最近推进 {time} · 速率未知',
           'progress.title': '当前文献',
           'progress.now': '正在处理',
           'progress.last': '上次停在',
+          'progress.stopped': '已停止（可续跑）',
           'progress.stale': '上次运行被中断',
+          'progress.paused': '已暂停',
+          'progress.waiting': '等待确认',
           'progress.none': '还没有运行过索引',
           'progress.queue': '第 {i}/{n} 篇',
+          'progress.queueTodo': '待办第 {j}/{m} 篇',
+          'progress.scanned': '本轮第 {i}/{n} 篇',
           'progress.page': '第 {p}/{n} 页',
           'progress.ocrDone': '本篇 OCR {done}/{total}',
           'progress.embedChunks': '向量化 {done}/{total} 块',
@@ -75,8 +107,10 @@
           'phase.extract:reuse': '复用页面缓存',
           'phase.chunk': '分块',
           'phase.embed': '向量化',
+          'phase.supplement': '补充材料',
           'phase.skip': '跳过（无变化）',
           'phase.done': '已完成',
+          'phase.stopped': '已停止',
           'phase.error': '出错',
           'unit.perPage': '秒/页',
           'unit.day': '天',
@@ -97,15 +131,19 @@
           'busy.index': '正在建索引/向量化…',
           'busy.sync': '正在同步镜像…',
           'lastAction.title': '上次操作',
-          'act.sync': '立即同步',
-          'act.index': '立即建索引',
-          'act.pause': '暂停',
-          'act.resume': '恢复',
+          'act.sync': '同步',
+          'act.index': '建索引',
+          'act.pause': '暂停自动同步',
+          'act.resume': '恢复自动同步',
+          'act.stop': '停止当前任务',
           'result.ok': '完成',
           'result.failed': '失败',
+          'result.stopped': '已停止',
           'result.mirror': '镜像 {n} 篇',
-          'result.skip': '跳过 {n}',
+          'result.skip': '无变化 {n}',
+          'result.noPdf': '无 PDF 跳过 {n}',
           'result.fail': '失败 {n}',
+          'result.backfill': '回填元数据 {n} 条',
           'result.processed': '处理 {n} 篇',
           'result.chunks': '分块 {n}',
           'result.retry': '重试',
@@ -118,13 +156,18 @@
           'recent.never': '从未',
           'index.name': '索引',
           'index.updated': '索引更新于 {time}',
-          'action.pause': '暂停',
-          'action.resume': '恢复',
+          'action.pause': '暂停自动同步',
+          'action.resume': '恢复自动同步',
           'action.sync': '立即同步',
           'action.index': '立即建索引',
+          'action.stop': '停止当前任务',
+          'action.start': '开始/继续任务',
+          'action.stopping': '正在停止…',
           'action.working': '执行中…',
           'action.busy': '已有任务在跑，请稍后再试',
-          'settings.title': '文献库参数',
+          'action.continue': '开始/继续任务',
+          'pause.hint': '「暂停自动同步」只停 Zotero 变更触发的自动更新，不会中断正在跑的 OCR/向量化；要停当前任务用「停止当前任务」。',
+          'settings.title': 'Obsidian 文献库参数',
           'settings.description': '保存后立即生效，不需要重启；只提交改动过的字段。',
           'settings.loading': '正在读取设置…',
           'settings.save': '保存',
@@ -152,30 +195,104 @@
           'field.layoutModelPath': '版面模型路径',
           'field.ocrDpi': 'OCR DPI',
           'field.ocrEnabled': '启用 OCR',
+          'field.figurePageFallback': '整页图兜底（慢）',
+          'field.figureCaptions': '识别图注（慢）',
           'field.chunkChars': '分块字符数',
           'field.embedBatch': '嵌入批大小',
           'field.debounceMs': '变更防抖（毫秒）',
           'field.autoSyncOnStart': '启动时自动同步',
-          'field.none': '（未设置）'
+          'field.ocrProvider': 'OCR 后端',
+          'field.mineruApiToken': 'MinerU Token',
+          'field.mineruBaseUrl': 'MinerU API 地址',
+          'field.mineruModel': 'MinerU 模型',
+          'field.mineruLanguage': 'MinerU 语言包',
+          'field.mineruScope': 'MinerU 解析范围',
+          'field.mineruMaxPagesPerRequest': '单次请求页数',
+          'field.mineruDailyPageLimit': '每日页数上限',
+          'field.mineruPollIntervalMs': '轮询间隔（毫秒）',
+          'field.mineruRequestTimeoutMs': '任务超时（毫秒）',
+          'field.mineruDecisionTimeoutMs': '确认等待超时（毫秒）',
+          'field.none': '（未设置）',
+          'group.mineru': 'MinerU 在线解析',
+          'mineru.groupHint': '纯在线调用 MinerU 云端 API，不会下载模型或在本机跑 MinerU。文件会上传到 MinerU；涉密材料建议改用本地 Ollama。',
+          'mineru.provider.auto': '自动（有 Token 用 MinerU，否则 Ollama）',
+          'mineru.provider.ollama': '仅本地 Ollama',
+          'mineru.provider.mineru': '仅 MinerU',
+          'mineru.model.vlm': 'vlm（推荐：公式/表格更准）',
+          'mineru.model.pipeline': 'pipeline（轻量）',
+          'mineru.scope.ocr-pages': '只解析缺文本页（省额度）',
+          'mineru.scope.whole-document': '整篇解析（更完整）',
+          'mineru.token.set': '已设置',
+          'mineru.token.unset': '未设置',
+          'mineru.token.placeholder': '粘贴 Token；留空保持不变',
+          'mineru.token.clear': '清除 Token',
+          'mineru.token.test': '测试 Token',
+          'mineru.token.testing': '测试中…',
+          'mineru.token.expires': '到期：{time}',
+          'mineru.token.expiresEstimated': '到期：{time}（按 90 天有效期估算）',
+          'mineru.token.expiryUnknown': '到期时间未知',
+          'mineru.token.ttlHint': '官方 Token 有效期为 90 天；到期前请重新生成并在上方粘贴替换。',
+          'mineru.token.testCost': '测试会提交 1 页演示 PDF，消耗 1 页额度。',
+          'mineru.quota.title': 'MinerU 额度',
+          'mineru.quota.today': '今日已用',
+          'mineru.quota.remaining': '剩余',
+          'mineru.quota.reset': '重置：{time}',
+          'mineru.quota.off': '当前走本地 Ollama，未启用 MinerU',
+          'mineru.quota.exhausted': '今日 MinerU 额度已用尽',
+          'mineru.quota.waiting': '等待确认：是否改用本地 Ollama',
+          'prompt.title': 'MinerU 需要确认',
+          'prompt.useLocal': '是，用本地 Ollama 继续',
+          'prompt.stop': '否，停止任务并暂停同步',
+          'prompt.hint': '选“否”会停止当前任务并暂停自动同步；之后可在设置里永久切换 OCR 后端。',
+          'prompt.detail': '本篇需要 {need} 页，今日剩余 {left} 页（上限 {limit} 页/天）',
+          'phase.mineru:plan': 'MinerU 规划页段',
+          'phase.mineru:upload': 'MinerU 上传',
+          'phase.mineru:wait': 'MinerU 解析等待',
+          'phase.mineru:collect': 'MinerU 收集结果',
+          'phase.mineru:merge': 'MinerU 合并页码',
+          'phase.mineru:decision': '等待确认'
         },
         en: {
-          'panel.title': 'Literature library',
-          'panel.description': 'Index progress, OCR queue and sync state; pause or resume automatic updates.',
+          'panel.title': 'Obsidian library',
+          'panel.description': 'Obsidian mirror notes, OCR queue and vector index progress; "Pause" here only pauses automatic sync.',
           'status.running': 'Running',
-          'status.paused': 'Paused',
+          'status.paused': 'Auto-sync paused',
           'status.idle': 'Idle',
+          'status.stopped': 'Stopped',
+          'status.waiting': 'Needs decision',
           'loading': 'Reading state…',
           'error.load': 'Failed to read state: {msg}',
           'error.retry': 'Retry',
           'kpi.docs': 'Indexed documents',
+          'kpi.totalDocs': 'Library documents',
           'kpi.pages': 'Pages',
           'kpi.chunks': 'Vector chunks',
           'kpi.size': 'Index size',
           'kpi.pendingDocs': 'OCR-pending docs',
+          'kpi.remainingDocs': 'Remaining documents',
+          'kpi.indexedSub': '{n} indexed',
+          'kpi.mirrorSub': '{n} mirrored / {total} total',
+          'kpi.indexedRatio': '{n} / {total} indexed',
+          'kpi.mirrorRatio': '{n} / {total} mirrored',
+          'queue.title': 'Work queue',
+          'queue.remaining': 'Remaining',
+          'queue.remainingValue': '{n} docs',
+          'queue.pendingOcr': 'Need OCR',
+          'queue.pendingOcrValue': '{docs} docs / {pages} pages',
+          'queue.notIndexed': 'Not indexed',
+          'queue.notIndexedValue': '{n} docs',
+          'queue.eta': 'OCR time left',
+          'queue.mirrorOk': '02Literature has {n} / {total} mirrored notes',
+          'queue.mirrorNoPdf': '{n} items have no usable PDF and are skipped (not pending)',
+          'queue.mirrorMissing': '02Literature has no notes yet: {n} docs to mirror — click "Sync now" and they appear one by one',
+          'queue.totalLine': '{total} total · {indexed}/{total} indexed · {mirror}/{mirrorTotal} mirrored',
+          'queue.totalLine': '{total} docs · {indexed} indexed · {mirror} mirrored',
           'ocr.title': 'OCR progress',
           'ocr.pending': 'Pending pages',
           'ocr.done': 'Done pages',
           'ocr.rate': 'Rate',
+          'ocr.rate.lastPage': 'Last page took',
+          'ocr.rate.runAvg': 'Run average',
           'ocr.eta': 'Time left',
           'ocr.unknown': 'unknown',
           'ocr.notRunning': 'OCR is not running — click "Index now (catch up OCR)" to start it',
@@ -184,9 +301,14 @@
           'progress.title': 'Current document',
           'progress.now': 'Scanning',
           'progress.last': 'Stopped at',
+          'progress.stopped': 'Stopped (resumable)',
           'progress.stale': 'Last run was interrupted',
+          'progress.paused': 'Paused',
+          'progress.waiting': 'Waiting for decision',
           'progress.none': 'No index run yet',
           'progress.queue': 'document {i}/{n}',
+          'progress.queueTodo': 'queue {j}/{m}',
+          'progress.scanned': 'scan {i}/{n}',
           'progress.page': 'page {p}/{n}',
           'progress.ocrDone': 'OCR this document {done}/{total}',
           'progress.embedChunks': 'embedding chunk {done}/{total}',
@@ -201,8 +323,10 @@
           'phase.extract:reuse': 'reusing page cache',
           'phase.chunk': 'chunking',
           'phase.embed': 'embedding',
+          'phase.supplement': 'supplementary material',
           'phase.skip': 'skipped (unchanged)',
           'phase.done': 'done',
+          'phase.stopped': 'stopped',
           'phase.error': 'error',
           'unit.perPage': 's/page',
           'unit.day': 'd',
@@ -223,15 +347,19 @@
           'busy.index': 'Building index / embeddings…',
           'busy.sync': 'Mirroring library…',
           'lastAction.title': 'Last action',
-          'act.sync': 'Sync now',
-          'act.index': 'Index now',
-          'act.pause': 'Pause',
-          'act.resume': 'Resume',
+          'act.sync': 'Sync',
+          'act.index': 'Index',
+          'act.pause': 'Pause auto-sync',
+          'act.resume': 'Resume auto-sync',
+          'act.stop': 'Stop current task',
           'result.ok': 'done',
           'result.failed': 'failed',
+          'result.stopped': 'stopped',
           'result.mirror': 'mirrored {n}',
-          'result.skip': 'skipped {n}',
+          'result.skip': 'unchanged {n}',
+          'result.noPdf': 'skipped without PDF {n}',
           'result.fail': 'failed {n}',
+          'result.backfill': 'metadata backfilled {n}',
           'result.processed': 'processed {n}',
           'result.chunks': 'chunks {n}',
           'result.retry': 'Retry',
@@ -244,13 +372,18 @@
           'recent.never': 'never',
           'index.name': 'Index',
           'index.updated': 'Index updated {time}',
-          'action.pause': 'Pause',
-          'action.resume': 'Resume',
+          'action.pause': 'Pause auto-sync',
+          'action.resume': 'Resume auto-sync',
           'action.sync': 'Sync now',
           'action.index': 'Index now',
+          'action.stop': 'Stop current task',
+          'action.start': 'Start / continue task',
+          'action.stopping': 'Stopping…',
           'action.working': 'Working…',
           'action.busy': 'A task is already running, try again shortly',
-          'settings.title': 'Library settings',
+          'action.continue': 'Continue indexing',
+          'pause.hint': '"Pause auto-sync" only stops updates triggered by Zotero changes; a running OCR/embedding task is not interrupted. Use "Stop current task" for that.',
+          'settings.title': 'Obsidian library settings',
           'settings.description': 'Changes apply immediately, no restart; only modified keys are submitted.',
           'settings.loading': 'Reading settings…',
           'settings.save': 'Save',
@@ -278,16 +411,67 @@
           'field.layoutModelPath': 'Layout model path',
           'field.ocrDpi': 'OCR DPI',
           'field.ocrEnabled': 'Enable OCR',
+          'field.figurePageFallback': 'Full-page figure fallback (slow)',
+          'field.figureCaptions': 'Figure captions (slow)',
           'field.chunkChars': 'Chunk characters',
           'field.embedBatch': 'Embedding batch',
           'field.debounceMs': 'Change debounce (ms)',
           'field.autoSyncOnStart': 'Sync on start',
-          'field.none': '(not set)'
+          'field.ocrProvider': 'OCR backend',
+          'field.mineruApiToken': 'MinerU token',
+          'field.mineruBaseUrl': 'MinerU API base URL',
+          'field.mineruModel': 'MinerU model',
+          'field.mineruLanguage': 'MinerU language',
+          'field.mineruScope': 'MinerU scope',
+          'field.mineruMaxPagesPerRequest': 'Pages per request',
+          'field.mineruDailyPageLimit': 'Daily page limit',
+          'field.mineruPollIntervalMs': 'Poll interval (ms)',
+          'field.mineruRequestTimeoutMs': 'Task timeout (ms)',
+          'field.mineruDecisionTimeoutMs': 'Decision timeout (ms)',
+          'field.none': '(not set)',
+          'group.mineru': 'MinerU online parsing',
+          'mineru.groupHint': 'Calls MinerU cloud API only — no model download, no local MinerU inference. Files are uploaded to MinerU; use local Ollama for confidential material.',
+          'mineru.provider.auto': 'Auto (MinerU when token set, else Ollama)',
+          'mineru.provider.ollama': 'Local Ollama only',
+          'mineru.provider.mineru': 'MinerU only',
+          'mineru.model.vlm': 'vlm (recommended: formulas/tables)',
+          'mineru.model.pipeline': 'pipeline (lighter)',
+          'mineru.scope.ocr-pages': 'Missing-text pages only (quota-saving)',
+          'mineru.scope.whole-document': 'Whole document',
+          'mineru.token.set': 'configured',
+          'mineru.token.unset': 'not configured',
+          'mineru.token.placeholder': 'Paste token; leave blank to keep current',
+          'mineru.token.clear': 'Clear token',
+          'mineru.token.test': 'Test token',
+          'mineru.token.testing': 'Testing…',
+          'mineru.token.expires': 'Expires: {time}',
+          'mineru.token.expiresEstimated': 'Expires: {time} (estimated from the 90-day TTL)',
+          'mineru.token.expiryUnknown': 'expiry unknown',
+          'mineru.token.ttlHint': 'Official tokens are valid for 90 days; regenerate one before expiry and paste it above.',
+          'mineru.token.testCost': 'Testing submits the official 1-page demo PDF and consumes 1 page of quota.',
+          'mineru.quota.title': 'MinerU quota',
+          'mineru.quota.today': 'Used today',
+          'mineru.quota.remaining': 'Remaining',
+          'mineru.quota.reset': 'Resets: {time}',
+          'mineru.quota.off': 'Using local Ollama; MinerU is off',
+          'mineru.quota.exhausted': 'MinerU quota exhausted for today',
+          'mineru.quota.waiting': 'Waiting for confirmation: switch to local Ollama?',
+          'prompt.title': 'MinerU needs a decision',
+          'prompt.useLocal': 'Yes, continue with local Ollama',
+          'prompt.stop': 'No, stop task and pause sync',
+          'prompt.hint': 'Choosing No stops the current task and pauses automatic sync. You can change the OCR backend permanently in settings.',
+          'prompt.detail': 'This document needs {need} pages; {left} pages left today (limit {limit}/day).',
+          'phase.mineru:plan': 'MinerU planning pages',
+          'phase.mineru:upload': 'MinerU uploading',
+          'phase.mineru:wait': 'MinerU waiting',
+          'phase.mineru:collect': 'MinerU collecting',
+          'phase.mineru:merge': 'MinerU merging pages',
+          'phase.mineru:decision': 'waiting for decision'
         }
       }
 
       var CSS = [
-        '.oke-panel{box-sizing:border-box;display:flex;flex-direction:column;gap:10px;height:100%;overflow-y:auto;padding:12px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:12px;line-height:1.5}',
+        '.oke-panel{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;height:100%;overflow-y:auto;padding:12px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:12px;line-height:1.5}',
         '.oke-head{display:flex;align-items:center;gap:8px;min-width:0}',
         '.oke-title{margin:0;flex:1;min-width:0;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
         '.oke-pill{display:inline-flex;align-items:center;gap:5px;flex:none;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;padding:1px 8px;font-size:11px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2)}',
@@ -296,6 +480,19 @@
         '.oke-pill-running .oke-dot{background:var(--dsw-alias-state-success-primary)}',
         '.oke-pill-paused{color:var(--dsw-alias-state-warn-primary)}',
         '.oke-pill-paused .oke-dot{background:var(--dsw-alias-state-warn-primary)}',
+        '.oke-pill-stopped{color:var(--dsw-alias-state-warn-primary)}',
+        '.oke-pill-stopped .oke-dot{background:var(--dsw-alias-state-warn-primary)}',
+        '.oke-pill-waiting{color:var(--dsw-alias-state-warn-primary)}',
+        '.oke-pill-waiting .oke-dot{background:var(--dsw-alias-state-warn-primary)}',
+        '.oke-modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.38);display:flex;align-items:center;justify-content:center;padding:18px;z-index:60}',
+        // 内联确认卡：不用 fixed 遮罩，避免宿主层级/指针事件导致"按钮点不动 + 聊天被盖住"。
+        '.oke-prompt{box-sizing:border-box;display:flex;flex-direction:column;gap:8px;border:1px solid var(--dsw-alias-state-warn-primary);border-radius:10px;background:var(--dsw-alias-bg-layer-1);padding:12px}',
+        '.oke-prompt-title{font-size:13px;font-weight:600}',
+        '.oke-modal{box-sizing:border-box;width:min(360px,92vw);display:flex;flex-direction:column;gap:9px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);padding:14px;box-shadow:0 12px 40px rgba(0,0,0,.35)}',
+        '.oke-modal-title{font-size:13px;font-weight:600}',
+        '.oke-modal-text{font-size:12px;line-height:1.55;overflow-wrap:anywhere}',
+        '.oke-modal-hint{font-size:11px;color:var(--dsw-alias-label-secondary);line-height:1.5}',
+        '.oke-modal-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}',
         '.oke-error{display:flex;align-items:flex-start;gap:8px;border:1px solid var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);color:var(--dsw-alias-state-error-primary);border-radius:8px;padding:6px 8px}',
         '.oke-error-text{flex:1;min-width:0;overflow-wrap:anywhere}',
         '.oke-btn{font:inherit;font-size:11px;cursor:pointer;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border-radius:6px;padding:3px 10px}',
@@ -420,6 +617,12 @@
         return date.toLocaleString()
       }
 
+      /** Token 到期：JWT 精确值 or 保存时间 + 90 天的估算值，文案要区分。 */
+      function fmtTokenExpiry(at, estimated, t) {
+        if (!at) return t('mineru.token.expiryUnknown')
+        return fill(t(estimated ? 'mineru.token.expiresEstimated' : 'mineru.token.expires'), { time: fmtTime(at, t) })
+      }
+
       /** 相对时间："刚刚 / N 分钟前 / N 小时前"，超过一天退回绝对时间。 */
       function fmtRelative(iso, t) {
         if (!iso) return t('recent.never')
@@ -463,10 +666,21 @@
           if (has('skipped') || has('unchanged')) {
             parts.push(fill(t('result.skip'), { n: fmtNum(has('skipped') ? summary.skipped : summary.unchanged) }))
           }
+          if (has('skippedNoPdf') && num(summary.skippedNoPdf) > 0) {
+            parts.push(fill(t('result.noPdf'), { n: fmtNum(summary.skippedNoPdf) }))
+          }
+          if (has('backfilled') && num(summary.backfilled) > 0) {
+            parts.push(fill(t('result.backfill'), { n: fmtNum(summary.backfilled) }))
+          }
         } else {
-          if (has('processed')) parts.push(fill(t('result.processed'), { n: fmtNum(summary.processed) }))
+          if (has('queueTotal') && num(summary.queueTotal) > 0) {
+            parts.push(fill(t('result.processed'), { n: fmtNum(summary.processed) }) + ' / ' + fmtNum(summary.queueTotal))
+          } else if (has('processed')) {
+            parts.push(fill(t('result.processed'), { n: fmtNum(summary.processed) }))
+          }
           if (has('chunks')) parts.push(fill(t('result.chunks'), { n: fmtNum(summary.chunks) }))
         }
+        if (summary.stopped === true) parts.push(t('result.stopped'))
         if (has('failed')) parts.push(fill(t('result.fail'), { n: fmtNum(summary.failed) }))
         return parts.join(' / ')
       }
@@ -489,10 +703,15 @@
       // ------------------------------------------------------------------ api
 
       function post(route, body) {
+        var controller = typeof AbortController === 'function' ? new AbortController() : null
+        var timer = setTimeout(function () {
+          try { if (controller) controller.abort() } catch (error) { /* 已结束 */ }
+        }, POST_TIMEOUT_MS)
         var init = {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body || {})
+          body: JSON.stringify(body || {}),
+          ...(controller ? { signal: controller.signal } : {})
         }
         return fetch(ROUTE + route, init).then(function (response) {
           return response.json().catch(function () {
@@ -505,6 +724,15 @@
               : (error && error.code ? error.code : 'HTTP ' + response.status)
             throw new Error(String(message))
           })
+        }).then(function (value) {
+          clearTimeout(timer)
+          return value
+        }, function (cause) {
+          clearTimeout(timer)
+          if (cause && cause.name === 'AbortError') {
+            throw new Error('请求超时（' + Math.round(POST_TIMEOUT_MS / 1000) + ' 秒无响应）')
+          }
+          throw cause
         })
       }
 
@@ -611,11 +839,61 @@
       function statusOf(snapshot) {
         if (!snapshot) return 'idle'
         var state = snapshot.state || {}
+        if (snapshot.prompt) return 'waiting'
         if (state.paused === true) return 'paused'
         if (snapshot.busy) return 'running'
         if (snapshot.ocr && snapshot.ocr.running === true) return 'running'
         if (snapshot.progress && snapshot.progress.state === 'running') return 'running'
+        if (snapshot.progress && snapshot.progress.state === 'waiting-user') return 'waiting'
+        if (snapshot.progress && (snapshot.progress.state === 'stopped' || snapshot.progress.state === 'paused')) return 'stopped'
         return 'idle'
+      }
+
+      /**
+       * MinerU 额度/Token 确认气泡（模态框）。两个出口：
+       *  - 是：本次任务临时改用本地 Ollama 继续；
+       *  - 否：停止当前任务并暂停自动同步。
+       * 没有"关闭"按钮：必须选一个，避免任务无声卡住。
+       */
+      /**
+       * MinerU 额度/Token 确认卡。
+       *
+       * 刻意做成**面板内联卡片**而不是全屏遮罩弹窗：之前用 position:fixed 的
+       * backdrop 时，出现"按钮点了没反应、整个应用被盖住回不到聊天"的锁死问题
+       * （宿主侧层级/指针事件一叠加就会这样）。内联卡片永远不挡聊天界面，
+       * 就算宿主请求失败，用户也还能继续用 DSH、手动关掉页签。
+       */
+      function PromptCard(props) {
+        var t = props.t
+        var prompt = props.prompt || {}
+        var busy = props.pending !== null
+        var detail = num(prompt.pagesNeeded) > 0
+          ? fill(t('prompt.detail'), {
+            need: fmtNum(prompt.pagesNeeded),
+            left: fmtNum(prompt.pagesRemaining),
+            limit: fmtNum(prompt.dailyLimit)
+          })
+          : ''
+        return h('section', { className: 'oke-prompt', role: 'alert' },
+          h('div', { className: 'oke-prompt-title' }, t('prompt.title')),
+          h('div', { className: 'oke-modal-text' }, String(prompt.message || '')),
+          detail ? h('div', { className: 'oke-modal-hint' }, detail) : null,
+          h('div', { className: 'oke-modal-hint' }, t('prompt.hint')),
+          busy ? h('div', { className: 'oke-modal-hint' }, t('action.working')) : null,
+          h('div', { className: 'oke-modal-actions' },
+            h(Btn, {
+              primary: true,
+              label: busy ? t('action.working') : t('prompt.useLocal'),
+              disabled: busy,
+              onClick: function () { props.onUseLocal() }
+            }),
+            h(Btn, {
+              label: busy ? t('action.working') : t('prompt.stop'),
+              disabled: busy,
+              onClick: function () { props.onStop() }
+            })
+          )
+        )
       }
 
       function LibraryPanel(props) {
@@ -632,10 +910,16 @@
         var pendingPair = useState(null)
         var pending = pendingPair[0]
         var setPending = pendingPair[1]
+        // 点了「停止当前任务」之后，按钮必须一直显示「正在停止…」，
+        // 直到 busy 与 progress 都确认任务真的结束，才允许变成「开始/继续任务」。
+        var stoppingPair = useState(false)
+        var stopping = stoppingPair[0]
+        var setStopping = stoppingPair[1]
         var noncePair = useState(0)
         var nonce = noncePair[0]
         var setNonce = noncePair[1]
         var aliveRef = useRef(true)
+        var alertedRef = useRef(null)
         var visible = !props || props.visible !== false
 
         useEffect(function () {
@@ -661,12 +945,13 @@
           }
         }, [visible, nonce])
 
-        var runAction = function (action) {
+        var runAction = function (action, extra) {
           if (pending !== null) return
           setPending(action)
           setMessage(null)
           setError(null)
-          post('act', { action: action }).then(function (value) {
+          var body = Object.assign({ action: action }, extra || {})
+          post('act', body).then(function (value) {
             if (!aliveRef.current) return
             setPending(null)
             setMessage(value && value.message ? String(value.message) : t('action.working'))
@@ -676,9 +961,31 @@
           }).catch(function (cause) {
             if (!aliveRef.current) return
             setPending(null)
+            if (action === 'stop') setStopping(false)
             setError(readableError(cause))
           })
         }
+
+        // 额度/Token 确认：气泡出现时把「Obsidian 文献库」页切到前台，避免用户看不到。
+        var promptAt = snap && snap.prompt ? String(snap.prompt.at || 'pending') : ''
+        useEffect(function () {
+          if (!promptAt) return
+          if (alertedRef.current === promptAt) return
+          alertedRef.current = promptAt
+          try {
+            if (sidebarSvc && typeof sidebarSvc.openTab === 'function') sidebarSvc.openTab({ type: TAB_ID })
+          } catch (error) { /* 面板可能已关闭；气泡仍在，下次打开可见 */ }
+        }, [promptAt])
+
+        // 停止请求发出后，等"所有相关任务真的没了"再解锁按钮：
+        // busy 为空且 progress 不再是 running/waiting-user 才算停完。
+        useEffect(function () {
+          if (!stopping || !snap) return
+          var busyNow = snap.busy === 'index' || snap.busy === 'sync'
+          var progState = snap.progress && snap.progress.state ? String(snap.progress.state) : ''
+          var active = busyNow || progState === 'running' || progState === 'waiting-user'
+          if (!active) setStopping(false)
+        }, [snap, stopping])
 
         var children = [
           h('div', { className: 'oke-head', key: 'head' },
@@ -701,31 +1008,66 @@
           children.push(h('div', { className: 'oke-muted', key: 'loading' }, t('loading')))
         }
 
+        // 额度/Token 确认：内联卡片，放在面板最上面，绝不遮挡聊天界面。
+        if (snap && snap.prompt) {
+          children.push(h(PromptCard, {
+            key: 'prompt-card',
+            t: t,
+            prompt: snap.prompt,
+            pending: pending,
+            onUseLocal: function () { runAction('mineruFallback', { useLocalOcr: true }) },
+            onStop: function () { runAction('mineruFallback', { useLocalOcr: false }) }
+          }))
+        }
+
         if (snap) children.push(h(PanelBody, { key: 'body', snap: snap, t: t, onRetry: runAction }))
 
+        // 首次渲染 snap 还是 null：这里任何 snap.xxx 都必须先挡掉，否则整块面板
+        // 会在 betterSidebar 里抛 "Cannot read properties of null"。
+        var hasSnap = snap !== null && snap !== undefined
+        var progState = hasSnap && snap.progress ? String(snap.progress.state || '') : ''
+        // 任务是否还活着：busy 或进度在跑/等确认都算。不能用 pending 参与判断，
+        // 否则点「停止」的 HTTP 一返回，按钮就会提前从"正在停止"变回"开始"。
+        var taskActive = hasSnap && (snap.busy === 'index' || snap.busy === 'sync'
+          || progState === 'running' || progState === 'waiting-user')
+        var syncPaused = hasSnap && snap.state && snap.state.paused === true
+        // 开始/继续 = 一步把该做的都做了：先补镜像，再补索引；都已就绪时做一次增量同步。
+        var startTask = function () {
+          if (!hasSnap) return
+          var q = snap.queue && typeof snap.queue === 'object' ? snap.queue : {}
+          var mirrorMissing = num(q.mirrorMissing)
+          var remaining = num(q.remainingDocs)
+          // 有索引欠账时先继续索引：镜像缺的那几篇由自动同步处理，否则
+          // "1 篇没有 PDF 的条目"会让开始按钮每次都只跑一遍同步、永远不进索引。
+          var action = remaining > 0 ? 'index' : (mirrorMissing > 0 ? 'sync' : 'sync')
+          runAction(action)
+        }
         children.push(h('div', { className: 'oke-actions', key: 'actions' },
           h(Btn, {
-            label: pending === 'pause' ? t('action.working') : t('action.pause'),
-            disabled: !snap || pending !== null || (snap.state && snap.state.paused === true),
-            onClick: function () { runAction('pause') }
-          }),
-          h(Btn, {
-            label: pending === 'resume' ? t('action.working') : t('action.resume'),
-            disabled: !snap || pending !== null || !(snap.state && snap.state.paused === true),
-            onClick: function () { runAction('resume') }
-          }),
-          h(Btn, {
-            label: pending === 'sync' ? t('action.working') : t('action.sync'),
+            label: pending === 'pause' || pending === 'resume' ? t('action.working')
+              : (syncPaused ? t('action.resume') : t('action.pause')),
             disabled: !snap || pending !== null,
-            onClick: function () { runAction('sync') }
+            onClick: function () { runAction(syncPaused ? 'resume' : 'pause') }
           }),
           h(Btn, {
-            label: pending === 'index' ? t('action.working') : t('action.index'),
-            primary: true,
-            disabled: !snap || pending !== null,
-            onClick: function () { runAction('index') }
+            // 停止请求发出后，必须等 busy 与 progress 都清空才切回「开始/继续任务」。
+            label: stopping || pending === 'stop' ? t('action.stopping')
+              : (taskActive ? t('action.stop') : t('action.start')),
+            primary: !taskActive && !stopping && pending === null,
+            disabled: !snap || pending !== null || stopping,
+            onClick: function () {
+              if (taskActive) {
+                setStopping(true)
+                runAction('stop')
+              } else {
+                startTask()
+              }
+            }
           })
         ))
+
+        // 「暂停」只停自动同步：这句常驻在按钮下方，消除歧义。
+        children.push(h('div', { className: 'oke-muted', key: 'pausehint' }, t('pause.hint')))
 
         if (message) children.push(h('div', { className: 'oke-msg', role: 'status', key: 'msg' }, message))
         if (snap && snap.baseDir) children.push(h('div', { className: 'oke-hint', key: 'base' }, String(snap.baseDir)))
@@ -739,6 +1081,7 @@
         var index = snap.index || {}
         var ocr = snap.ocr || {}
         var state = snap.state || {}
+        var queue = snap.queue || {}
         var trend = Array.isArray(snap.trend) ? snap.trend : []
         var done = num(ocr.donePages)
         var pendingPages = num(ocr.pendingPages)
@@ -747,14 +1090,74 @@
 
         var kpis = h('div', { className: 'oke-kpis' },
           h(Kpi, {
+            label: t('kpi.totalDocs'),
+            value: fmtNum(queue.totalDocs),
+            sub: fill(t('kpi.mirrorRatio'), { n: fmtNum(queue.mirrorDocs), total: fmtNum(queue.mirrorTotal || queue.totalDocs) })
+          }),
+          h(Kpi, {
             label: t('kpi.docs'),
             value: fmtNum(index.docs),
-            sub: num(ocr.pendingDocs) > 0 ? t('kpi.pendingDocs') + ' ' + fmtNum(ocr.pendingDocs) : null
+            sub: num(queue.totalDocs) > 0
+              ? fill(t('kpi.indexedRatio'), { n: fmtNum(queue.indexedDocs), total: fmtNum(queue.totalDocs) })
+              : (num(queue.remainingDocs) > 0 ? fill(t('kpi.remainingDocs'), { n: fmtNum(queue.remainingDocs) }) : null)
           }),
-          h(Kpi, { label: t('kpi.pages'), value: fmtNum(index.pages) }),
           h(Kpi, { label: t('kpi.chunks'), value: fmtNum(index.count) }),
           h(Kpi, { label: t('kpi.size'), value: fmtMb(index.mb) })
         )
+
+        // 队列：全库/已索引/待处理/待 OCR/未镜像，这组数回答"还剩多少篇要做"。
+        var queueSection = h('section', { className: 'oke-section' },
+          h('h3', { className: 'oke-section-title' },
+            h('span', null, t('queue.title')),
+            h('b', null, fill(t('queue.totalLine'), {
+              total: fmtNum(queue.totalDocs),
+              indexed: fmtNum(queue.indexedDocs),
+              mirror: fmtNum(queue.mirrorDocs),
+              mirrorTotal: fmtNum(queue.mirrorTotal || queue.totalDocs)
+            }))
+          ),
+          h('div', { className: 'oke-rows' },
+            h(InfoRow, { label: t('queue.remaining'), value: fill(t('queue.remainingValue'), { n: fmtNum(queue.remainingDocs) }) }),
+            h(InfoRow, { label: t('queue.pendingOcr'), value: fill(t('queue.pendingOcrValue'), { docs: fmtNum(queue.pendingOcrDocs), pages: fmtNum(queue.pendingOcrPages) }) }),
+            h(InfoRow, { label: t('queue.notIndexed'), value: fill(t('queue.notIndexedValue'), { n: fmtNum(queue.notIndexedDocs) }) }),
+            h(InfoRow, { label: t('queue.eta'), value: fmtEta(queue.etaHours, t) })
+          ),
+          num(queue.mirrorMissing) > 0
+            ? h('div', { className: 'oke-warn', role: 'status' }, fill(t('queue.mirrorMissing'), { n: fmtNum(queue.mirrorMissing) }))
+            : (num(queue.mirrorDocs) > 0 ? h('div', { className: 'oke-hint' }, fill(t('queue.mirrorOk'), { n: fmtNum(queue.mirrorDocs), total: fmtNum(queue.mirrorTotal || queue.totalDocs) })) : null),
+          num(queue.mirrorNoPdf) > 0
+            ? h('div', { className: 'oke-hint' }, fill(t('queue.mirrorNoPdf'), { n: fmtNum(queue.mirrorNoPdf) }))
+            : null
+        )
+
+        // MinerU 额度：今日已用/上限/剩余/重置；额度不足或 Token 问题时在下方给醒目提示。
+        var mineru = snap.mineru && typeof snap.mineru === 'object' ? snap.mineru : {}
+        var mineruSection = null
+        if (mineru.tokenSet || mineru.enabled || mineru.waiting || num(mineru.pagesToday) > 0) {
+          var mineruPercent = num(mineru.dailyPageLimit) > 0
+            ? Math.min(100, Math.round((num(mineru.pagesToday) / num(mineru.dailyPageLimit)) * 100))
+            : 0
+          mineruSection = h('section', { className: 'oke-section' },
+            h('h3', { className: 'oke-section-title' },
+              h('span', null, t('mineru.quota.title')),
+              h('b', null, mineru.enabled ? String(mineru.provider || '') : t('mineru.quota.off'))
+            ),
+            h('div', { className: 'oke-bar' },
+              h('div', { className: 'oke-bar-fill', style: { width: mineruPercent + '%' } })),
+            h('div', { className: 'oke-bar-meta' },
+              h('span', null, t('mineru.quota.today') + ' ' + fmtNum(mineru.pagesToday) + '/' + fmtNum(mineru.dailyPageLimit)),
+              h('span', null, t('mineru.quota.remaining') + ' ' + fmtNum(mineru.remainingPages))
+            ),
+            h('div', { className: 'oke-rows' },
+              h(InfoRow, { label: t('mineru.quota.reset'), value: fmtTime(mineru.resetAt, t) })
+            ),
+            mineru.tokenSet
+              ? h('div', { className: 'oke-hint' }, fmtTokenExpiry(mineru.tokenExpiresAt, mineru.tokenExpiresEstimated, t))
+              : null,
+            mineru.exhausted ? h('div', { className: 'oke-warn' }, t('mineru.quota.exhausted')) : null,
+            mineru.waiting ? h('div', { className: 'oke-warn' }, t('mineru.quota.waiting')) : null
+          )
+        }
 
         // busy 是控制器里的阶段名（index/sync），翻成人话再显示。
         var busyText = snap.busy === 'index' ? t('busy.index') : (snap.busy === 'sync' ? t('busy.sync') : String(snap.busy))
@@ -772,10 +1175,17 @@
           var pagePct = pageTotal > 0 ? Math.round((pageDone / pageTotal) * 100) : 0
           var progTitle = String(prog.title || prog.docId)
           var progState = prog.state === 'running' ? t('progress.now')
-            : (prog.state === 'stale' ? t('progress.stale') : t('progress.last'))
-          var queueText = num(prog.docTotal) > 0
-            ? fill(t('progress.queue'), { i: fmtNum(prog.docIndex), n: fmtNum(prog.docTotal) })
+            : prog.state === 'waiting-user' ? t('progress.waiting')
+              : prog.state === 'stopped' ? t('progress.stopped')
+                : prog.state === 'paused' ? t('progress.paused')
+                  : (prog.state === 'stale' ? t('progress.stale') : t('progress.last'))
+          // 两个口径分开显示：本轮扫描位置（含会秒跳过的）与真实待办位置（不含跳过）。
+          var scanText = num(prog.docTotal) > 0
+            ? fill(t('progress.scanned'), { i: fmtNum(prog.docIndex), n: fmtNum(prog.docTotal) })
             : ''
+          var queueText = num(prog.queueTotal) > 0
+            ? fill(t('progress.queueTodo'), { j: fmtNum(prog.queueIndex), m: fmtNum(prog.queueTotal) })
+            : (num(prog.docTotal) > 0 ? fill(t('progress.queue'), { i: fmtNum(prog.docIndex), n: fmtNum(prog.docTotal) }) : '')
           var phaseText = prog.phase ? t('phase.' + prog.phase) : ''
           var pageText = pageTotal > 0
             ? fill(t('progress.page'), { p: fmtNum(pageDone), n: fmtNum(pageTotal) })
@@ -801,7 +1211,7 @@
               h('b', null, progState)
             ),
             h('div', { className: 'oke-progress-doc', title: progTitle }, progTitle + '（' + prog.docId + '）'),
-            h('div', { className: 'oke-progress-note' }, [queueText, phaseText].filter(Boolean).join(' · ')),
+            h('div', { className: 'oke-progress-note' }, [queueText, scanText, phaseText].filter(Boolean).join(' · ')),
             pageTotal > 0
               ? h('div', { className: 'oke-bar' },
                 h('div', { className: 'oke-bar-fill', style: { width: pagePct + '%' } }))
@@ -843,7 +1253,10 @@
             h('span', null, t('ocr.pending') + ' ' + fmtNum(pendingPages))
           ),
           h('div', { className: 'oke-rows' },
-            h(InfoRow, { label: t('ocr.rate'), value: fmtRate(ocr.secPerPage, t) }),
+            h(InfoRow, {
+              label: t(ocr.rateSource === 'last-page' ? 'ocr.rate.lastPage' : (ocr.rateSource === 'run-average' ? 'ocr.rate.runAvg' : 'ocr.rate')),
+              value: fmtRate(ocr.secPerPage, t)
+            }),
             h(InfoRow, { label: t('ocr.eta'), value: fmtEta(ocr.etaHours, t) })
           ),
           ocrNote
@@ -931,7 +1344,7 @@
         }
 
         return h('div', { className: 'oke-stack' },
-          kpis, busy, progressSection, ocrSection, trendSection, actionSection, recentSection, diagSection)
+          kpis, busy, queueSection, mineruSection, progressSection, ocrSection, trendSection, actionSection, recentSection, diagSection)
       }
 
       function InfoRow(props) {
@@ -966,6 +1379,8 @@
           fields: [
             { key: 'ocrDpi', type: 'int' },
             { key: 'ocrEnabled', type: 'bool' },
+            { key: 'figurePageFallback', type: 'bool' },
+            { key: 'figureCaptions', type: 'bool' },
             { key: 'chunkChars', type: 'int' },
             { key: 'embedBatch', type: 'int' }
           ]
@@ -975,6 +1390,22 @@
           fields: [
             { key: 'debounceMs', type: 'int' },
             { key: 'autoSyncOnStart', type: 'bool' }
+          ]
+        },
+        {
+          id: 'mineru',
+          fields: [
+            { key: 'ocrProvider', type: 'select', optionGroup: 'mineru.provider', options: ['auto', 'ollama', 'mineru'] },
+            { key: 'mineruApiToken', type: 'password' },
+            { key: 'mineruBaseUrl', type: 'text' },
+            { key: 'mineruModel', type: 'select', optionGroup: 'mineru.model', options: ['vlm', 'pipeline'] },
+            { key: 'mineruLanguage', type: 'text' },
+            { key: 'mineruScope', type: 'select', optionGroup: 'mineru.scope', options: ['ocr-pages', 'whole-document'] },
+            { key: 'mineruMaxPagesPerRequest', type: 'int' },
+            { key: 'mineruDailyPageLimit', type: 'int' },
+            { key: 'mineruPollIntervalMs', type: 'int' },
+            { key: 'mineruRequestTimeoutMs', type: 'int' },
+            { key: 'mineruDecisionTimeoutMs', type: 'int', min: 0 }
           ]
         }
       ]
@@ -991,6 +1422,11 @@
         var source = settings && typeof settings === 'object' ? settings : {}
         var out = {}
         FIELDS.forEach(function (field) {
+          if (field.type === 'password') {
+            // 服务端从不回显密钥；表单里的 Token 永远是"新输入"，留空表示不改。
+            out[field.key] = ''
+            return
+          }
           var raw = source[field.key]
           if (field.type === 'bool') out[field.key] = raw !== false
           else out[field.key] = raw === undefined || raw === null ? '' : String(raw)
@@ -1030,6 +1466,12 @@
         var customPair = useState({})
         var customKeys = customPair[0]
         var setCustomKeys = customPair[1]
+        var tokenMsgPair = useState(null)
+        var tokenMessage = tokenMsgPair[0]
+        var setTokenMessage = tokenMsgPair[1]
+        var testingPair = useState(false)
+        var tokenTesting = testingPair[0]
+        var setTokenTesting = testingPair[1]
         var aliveRef = useRef(true)
 
         var adopt = function (value, list) {
@@ -1071,6 +1513,45 @@
           })
         }
 
+        var applySettings = function (settings) {
+          if (!settings || typeof settings !== 'object') return
+          setSnap(function (prev) {
+            return Object.assign({}, prev || {}, { settings: settings })
+          })
+          setForm(normalizeForm(settings))
+          setInitial(normalizeForm(settings))
+        }
+
+        var clearToken = function () {
+          if (saving) return
+          setTokenMessage(null)
+          setError(null)
+          post('settings', { patch: { mineruApiToken: '' } }).then(function (settings) {
+            if (!aliveRef.current) return
+            applySettings(settings)
+            setTokenMessage(t('mineru.token.clear') + ' · ' + t('settings.saved'))
+          }).catch(function (cause) {
+            if (!aliveRef.current) return
+            setError(t('settings.saveFailed', { msg: readableError(cause) }))
+          })
+        }
+
+        var testToken = function () {
+          if (tokenTesting) return
+          setTokenTesting(true)
+          setTokenMessage(null)
+          setError(null)
+          post('act', { action: 'mineruTest' }).then(function (value) {
+            if (!aliveRef.current) return
+            setTokenTesting(false)
+            setTokenMessage(value && value.message ? String(value.message) : t('settings.saved'))
+          }).catch(function (cause) {
+            if (!aliveRef.current) return
+            setTokenTesting(false)
+            setError(readableError(cause))
+          })
+        }
+
         var setCustom = function (key, value) {
           setCustomKeys(function (prev) {
             var next = Object.assign({}, prev || {})
@@ -1089,11 +1570,18 @@
               if (value !== initial[field.key]) patch[field.key] = value === true
               return
             }
+            if (field.type === 'password') {
+              // 留空 = 不改；只有输入了新 Token 才提交。
+              var token = value === undefined || value === null ? '' : String(value).trim()
+              if (token) patch[field.key] = token
+              return
+            }
             var text = value === undefined || value === null ? '' : String(value)
             if (text === String(initial[field.key] === undefined ? '' : initial[field.key])) return
             if (field.type === 'int') {
               var parsed = Number(text)
-              if (!Number.isInteger(parsed) || parsed < 1) {
+              var minValue = field.min === 0 ? 0 : 1
+              if (!Number.isInteger(parsed) || parsed < minValue) {
                 if (invalid === null) invalid = field.key
                 return
               }
@@ -1185,12 +1673,54 @@
                 h('option', { value: '__custom__' }, t('settings.custom'))
               )
             }
+          } else if (field.type === 'select') {
+            var selected = value === undefined || value === null ? '' : String(value)
+            control = h('select', {
+              id: id,
+              className: 'oke-select',
+              value: selected,
+              onChange: function (event) { setField(key, event.target.value) }
+            },
+              (field.options || []).map(function (option) {
+                return h('option', { key: option, value: option }, t(field.optionGroup + '.' + option))
+              })
+            )
+          } else if (field.type === 'password') {
+            var tokenSet = !!(snap && snap.settings && snap.settings.mineruApiTokenSet)
+            var expiresAt = snap && snap.settings ? snap.settings.mineruTokenExpiresAt : null
+            var expiresEstimated = !!(snap && snap.settings && snap.settings.mineruTokenExpiresEstimated)
+            var statusText = (tokenSet ? t('mineru.token.set') : t('mineru.token.unset')) + ' · '
+              + fmtTokenExpiry(expiresAt, expiresEstimated, t)
+            control = h('div', { className: 'oke-stack' },
+              h('input', {
+                id: id,
+                className: 'oke-input',
+                type: 'password',
+                value: value === undefined || value === null ? '' : String(value),
+                placeholder: t('mineru.token.placeholder'),
+                spellCheck: false,
+                autoComplete: 'new-password',
+                onChange: function (event) { setField(key, event.target.value) }
+              }),
+              h('div', { className: 'oke-row-inline' },
+                h(Btn, {
+                  label: tokenTesting ? t('mineru.token.testing') : t('mineru.token.test'),
+                  disabled: tokenTesting,
+                  onClick: testToken
+                }),
+                h(Btn, { label: t('mineru.token.clear'), disabled: saving || !tokenSet, onClick: clearToken })
+              ),
+              h('div', { className: 'oke-hint' }, statusText),
+              h('div', { className: 'oke-hint' }, t('mineru.token.testCost')),
+              h('div', { className: 'oke-hint' }, t('mineru.token.ttlHint')),
+              tokenMessage ? h('div', { className: 'oke-msg', role: 'status' }, tokenMessage) : null
+            )
           } else {
             control = h('input', {
               id: id,
               className: 'oke-input',
               type: field.type === 'int' ? 'number' : 'text',
-              min: field.type === 'int' ? 1 : undefined,
+              min: field.type === 'int' ? (field.min === 0 ? 0 : 1) : undefined,
               value: value === undefined || value === null ? '' : String(value),
               spellCheck: false,
               onChange: function (event) { setField(key, event.target.value) }
@@ -1225,6 +1755,7 @@
             GROUPS.map(function (group) {
               return h('section', { className: 'oke-group', key: group.id },
                 h('h4', { className: 'oke-group-title' }, t('group.' + group.id)),
+                group.id === 'mineru' ? h('p', { className: 'oke-hint' }, t('mineru.groupHint')) : null,
                 group.fields.map(renderField)
               )
             })
@@ -1254,10 +1785,14 @@
         var rows = FIELDS.filter(function (field) {
           return Object.prototype.hasOwnProperty.call(settings, field.key)
         }).map(function (field) {
+          var value = settings[field.key]
+          if (field.type === 'select' && value !== undefined && value !== null && value !== '') {
+            value = props.t(field.optionGroup + '.' + String(value))
+          }
           return h(InfoRow, {
             key: field.key,
             label: props.t('field.' + field.key),
-            value: formatValue(settings[field.key], props.t)
+            value: formatValue(value, props.t)
           })
         })
         if (rows.length === 0) return null
@@ -1323,6 +1858,7 @@
               sidebar = typeof scope.get === 'function' ? scope.get('betterSidebar') : null
             } catch (error) { sidebar = null }
             if (!sidebar || typeof sidebar.registerTab !== 'function') return
+            sidebarSvc = sidebar
             scope.effect(function () {
               var off = sidebar.registerTab({
                 id: TAB_ID,

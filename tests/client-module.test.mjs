@@ -172,13 +172,45 @@ test('factory hands back { inject, apply } and registers both surfaces', () => {
   assert.ok(dict.en && typeof dict.en === 'object', 'en dictionary missing')
   assert.equal(typeof dict.zh['panel.title'], 'string')
   assert.equal(typeof dict.en['panel.title'], 'string')
-  assert.equal(dict.zh['panel.title'], '文献库')
+  assert.equal(dict.zh['panel.title'], 'Obsidian 文献库')
+  assert.equal(dict.en['panel.title'], 'Obsidian library')
+  // 暂停只停自动同步：按钮与常驻提示必须说清楚，否则和"停止任务"混淆。
+  assert.equal(dict.zh['action.pause'], '暂停自动同步')
+  assert.equal(dict.zh['action.stop'], '停止当前任务')
+  assert.equal(dict.zh['action.start'], '开始/继续任务')
+  assert.equal(dict.zh['action.stopping'], '正在停止…')
+  assert.match(dict.zh['pause.hint'], /不会中断正在跑的 OCR/)
+  assert.equal(dict.en['action.pause'], 'Pause auto-sync')
+  // 队列文案：全库/待处理/待 OCR/未索引/预计剩余
+  for (const key of ['kpi.totalDocs', 'queue.title', 'queue.remaining', 'queue.pendingOcrValue', 'queue.notIndexedValue', 'queue.eta', 'progress.queueTodo', 'queue.mirrorNoPdf', 'action.start', 'action.stopping']) {
+    assert.equal(typeof dict.zh[key], 'string', 'zh missing ' + key)
+    assert.equal(typeof dict.en[key], 'string', 'en missing ' + key)
+  }
+  // MinerU 设置与确认气泡文案：中文/英文都要有，避免界面出现裸 key。
+  for (const key of [
+    'group.mineru', 'field.ocrProvider', 'field.mineruApiToken', 'mineru.groupHint',
+    'mineru.token.set', 'mineru.token.unset', 'mineru.token.test', 'mineru.token.clear',
+    'mineru.quota.title', 'mineru.quota.today', 'mineru.quota.remaining', 'mineru.quota.reset',
+    'prompt.title', 'prompt.useLocal', 'prompt.stop', 'prompt.detail',
+    'mineru.provider.auto', 'mineru.model.vlm', 'mineru.scope.ocr-pages',
+  ]) {
+    assert.equal(typeof dict.zh[key], 'string', 'zh missing ' + key)
+    assert.equal(typeof dict.en[key], 'string', 'en missing ' + key)
+  }
+  assert.equal(dict.zh['prompt.useLocal'], '是，用本地 Ollama 继续')
+  assert.equal(dict.zh['prompt.stop'], '否，停止任务并暂停同步')
 
   // 4) the returned cleanup is callable (twice, without throwing)
   assert.equal(typeof cleanup, 'function')
   assert.doesNotThrow(() => cleanup())
   assert.doesNotThrow(() => cleanup())
   assert.ok(disposers.length > 0, 'registrations must be disposed through ctx.effect')
+
+  // 5) 首次渲染（snap 仍为 null）不能抛：betterSidebar 会整块报错。
+  //    回归用例覆盖 "Cannot read properties of null (reading 'busy')"。
+  const panel = calls.tabs[0].component
+  assert.equal(typeof panel, 'function')
+  assert.doesNotThrow(() => { panel({ visible: true, t: (key) => key }) }, 'panel render with snap=null must not throw')
 })
 
 test('apply survives a host without betterSidebar', () => {

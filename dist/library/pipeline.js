@@ -14,9 +14,11 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { indexFingerprint, readDocs, upsertDocs } from './index-store.js'
+import { MineruClient, MineruError, MINERU_MAX_FILE_BYTES, pagesFromContentList } from './mineru-client.js'
+import { quotaView, recordUsage } from './mineru-quota.js'
 import { pickMainAttachment } from './naming.js'
 
 /** 分块器版本：改动分块规则时必须 +1，否则旧索引不会重建。 */
@@ -432,17 +434,338 @@ export function canReuseExtract(meta, wanted = {}) {
   return true
 }
 
+/** 与 `py/doc_extract.py` 的 `MIN_CACHE_CHARS` 对齐：低于它视为"这页缺文本"。 */
+export const MIN_TEXT_CHARS = 10
+/** MinerU 结果内容列表的本地缓存目录名（在运行期目录下）。 */
+export const MINERU_CACHE_DIR = 'mineru-cache'
+
+/** 停止标记文件：面板「停止当前任务」写它，python 与 MinerU 轮询都会检查。 */
+export function stopFilePath(runtime) {
+  return join(runtime?.library ?? '', 'stop.flag')
+}
+
+/**
+ * mineru 分支需要的用户决策（额度不足 / Token 无效）。
+ * 不按"失败"记：宿主会把它转成面板气泡，等用户选"换 Ollama"或"停止+暂停同步"。
+ */
+export class MineruDecisionError extends Error {
+  constructor(payload) {
+    const message = String(payload?.message || 'MinerU 需要用户确认后才能继续')
+    super(message)
+    this.name = 'MineruDecisionError'
+    this.code = 'MINERU_DECISION'
+    this.payload = payload || {}
+  }
+}
+
+/** OCR 后端解析：显式配置 > 运行期覆盖（本次任务临时切 Ollama）> 自动。 */
+export function resolveOcrProvider(settings = {}, override = null) {
+  const forced = String(override || settings.ocrProviderOverride || '').trim()
+  if (forced === 'ollama' || forced === 'mineru') return forced
+  const configured = String(settings.ocrProvider || 'auto').trim()
+  if (configured === 'ollama' || configured === 'mineru') return configured
+  return String(settings.mineruApiToken || '').trim() ? 'mineru' : 'ollama'
+}
+
+/** 读取一份 JSONL；坏行跳过。 */
+export function readJsonlFile(file) {
+  if (!existsSync(file)) return []
+  const rows = []
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      const row = JSON.parse(trimmed)
+      if (row && typeof row === 'object') rows.push(row)
+    } catch {
+      // 单行损坏只丢这一行
+    }
+  }
+  return rows
+}
+
+/**
+ * 把"缺文本页"按连续段分组，并保证单段不超过 MinerU 单次页数上限。
+ * 只请求真正缺文本的页，连续页合并成一段（页间不夹带文本页），省额度。
+ * @param {number[]} pages 1 基页码，升序
+ * @param {number} maxPages
+ * @returns {Array<{start:number,end:number}>}
+ */
+export function groupPageRanges(pages, maxPages = 200) {
+  const list = Array.isArray(pages)
+    ? [...new Set(pages.map(Number).filter(n => Number.isInteger(n) && n > 0))].sort((a, b) => a - b)
+    : []
+  const cap = Math.max(1, Math.min(600, Number(maxPages) || 200))
+  const out = []
+  let start = 0
+  let last = 0
+  const flush = () => {
+    if (!start) return
+    for (let from = start; from <= last; from += cap) out.push({ start: from, end: Math.min(last, from + cap - 1) })
+    start = 0
+    last = 0
+  }
+  for (const page of list) {
+    if (!start) {
+      start = page
+      last = page
+      continue
+    }
+    if (page === last + 1 && page - start + 1 <= cap) {
+      last = page
+      continue
+    }
+    flush()
+    start = page
+    last = page
+  }
+  flush()
+  return out
+}
+
+/** MinerU 内容列表缓存路径：PDF 指纹 + 页段 + 模型/语言/范围。 */
+export function mineruCachePath(runtime, pdfSha1, range, model, language, scope) {
+  const key = [String(range.start), String(range.end), String(model), String(language), String(scope)].join('-')
+  return join(runtime.library, MINERU_CACHE_DIR, String(pdfSha1), key + '.content_list.json')
+}
+
+function ensureDirFor(file) {
+  try { mkdirSync(dirname(file), { recursive: true }) } catch { /* 目录已存在或权限问题，交给写文件报错 */ }
+}
+
+/** 拆出 PDF 的某段页码到临时文件（MinerU 单次请求页数/体积超限时用）。 */
+async function splitPdfRange(pythonExe, source, out, range, onProgress) {
+  ensureDirFor(out)
+  const result = await runJson(pythonExe, scriptPath('pdf_tools.py'), [
+    '--in', source,
+    '--out', out,
+    '--ranges', String(range.start) + '-' + String(range.end),
+  ], { timeoutMs: 10 * 60 * 1000 })
+  if (!existsSync(out)) throw new Error('PDF 拆段失败：' + String(result?.error || out))
+  return out
+}
+
+/**
+ * MinerU 分支：本地文本层先跑一遍（`--no-ocr`），只把缺文本页段交给 MinerU，
+ * 再按页码合并回 pages JSONL。
+ *
+ * 返回 `{extract}` 或 `{stopped:true}`；额度不足/Token 问题抛 MineruDecisionError
+ * 交给面板气泡处理。**预检在提交前完成**：额度不够时一个请求都不会发。
+ */
+async function extractPagesViaMineru(input) {
+  const { doc, settings, runtime, pythonExe, stamp, pagesFile, report, shouldStop, stopFile } = input
+  const stopped = () => (typeof shouldStop === 'function' && shouldStop()) || (stopFile && existsSync(stopFile))
+  const localPagesFile = join(runtime.tmp, doc.docId + '.local.jsonl')
+  report('mineru:plan')
+  const local = await runJson(pythonExe, scriptPath('doc_extract.py'), [
+    '--pdf', doc.pdfPath,
+    '--doc-id', doc.docId,
+    '--out', localPagesFile,
+    '--no-ocr',
+    '--stop-file', stopFile || '',
+  ], {
+    timeoutMs: 0,
+    idleTimeoutMs: Number(settings.ocrStallTimeoutMs) > 0 ? Number(settings.ocrStallTimeoutMs) : 0,
+    onProgress: event => {
+      if (!event || typeof event !== 'object') return
+      const { kind, ...rest } = event
+      report(kind === 'doc' ? 'extract:doc' : kind === 'page' ? 'extract:page' : 'extract:progress', rest)
+    },
+  })
+  if (local?.stopped === true) return { stopped: true, processed: local.processed ?? 0, pages: local.pages ?? 0 }
+
+  const rows = readJsonlFile(localPagesFile)
+  const lowPages = rows
+    .filter(row => String(row.text ?? '').trim().length < MIN_TEXT_CHARS)
+    .map(row => Number(row.page))
+  // ocr-pages：只请求缺文本页，省额度；whole-document：整篇请求（页码 1..总页数）。
+  const totalPageCount = Number(local?.totalPages) || rows.length
+  const requestedPages = settings.mineruScope === 'whole-document'
+    ? Array.from({ length: totalPageCount }, (_, index) => index + 1)
+    : lowPages
+  const ranges = groupPageRanges(requestedPages, settings.mineruMaxPagesPerRequest)
+  const baseExtract = {
+    ok: true,
+    extractor: EXTRACTOR_VERSION,
+    docId: doc.docId,
+    pages: rows.length,
+    totalPages: local?.totalPages ?? rows.length,
+    textPages: 0,
+    ocrPages: 0,
+    needsOcr: 0,
+    ocrCached: 0,
+    ocrFailed: local?.ocrFailed ?? 0,
+    ocrSkipped: local?.ocrSkipped ?? 0,
+    mineruPages: 0,
+    mineruChunks: ranges.length,
+    mineruCacheHits: 0,
+    mineruModel: settings.mineruModel,
+  }
+  // 没有缺文本页：MinerU 一次都不用调。
+  if (ranges.length === 0) {
+    writeFileSync(pagesFile, rows.map(row => JSON.stringify(row)).join('\n') + (rows.length ? '\n' : ''), 'utf8')
+    let textPages = 0
+    for (const row of rows) if (String(row.text ?? '').trim().length >= MIN_TEXT_CHARS) textPages += 1
+    return { extract: { ...baseExtract, textPages, needsOcr: 0 } }
+  }
+
+  const token = String(settings.mineruApiToken || '').trim()
+  if (!token) {
+    throw new MineruDecisionError({
+      kind: 'token',
+      message: '尚未配置 MinerU Token，但当前 OCR 后端选择了 MinerU。是否改用本地 Ollama 继续？',
+      docId: doc.docId,
+      title: doc.title || '',
+    })
+  }
+
+  const pagesNeeded = ranges.reduce((sum, range) => sum + (range.end - range.start + 1), 0)
+  const quota = quotaView(runtime.library, settings.mineruDailyPageLimit)
+  if (quota.remaining < pagesNeeded) {
+    throw new MineruDecisionError({
+      kind: 'quota',
+      message: 'MinerU 今日额度不足：本篇需要 ' + pagesNeeded + ' 页，今日剩余 ' + quota.remaining
+        + ' 页（上限 ' + quota.limit + ' 页/天，明日重置）。是否改用本地 Ollama 继续？',
+      docId: doc.docId,
+      title: doc.title || '',
+      pagesNeeded,
+      pagesRemaining: quota.remaining,
+      dailyLimit: quota.limit,
+      day: quota.day,
+    })
+  }
+
+  const client = new MineruClient({
+    baseUrl: settings.mineruBaseUrl,
+    token,
+    pollIntervalMs: settings.mineruPollIntervalMs,
+    requestTimeoutMs: settings.mineruRequestTimeoutMs,
+  })
+  const byPage = new Map()
+  let apiPages = 0
+  let cacheHits = 0
+
+  for (const range of ranges) {
+    if (stopped()) return { stopped: true, processed: 0, pages: rows.length }
+    const cache = mineruCachePath(runtime, stamp.pdfSha1, range, settings.mineruModel, settings.mineruLanguage, settings.mineruScope)
+    let contentList = null
+    if (existsSync(cache)) {
+      try {
+        const parsed = JSON.parse(readFileSync(cache, 'utf8'))
+        if (Array.isArray(parsed)) {
+          contentList = parsed
+          cacheHits += 1
+        }
+      } catch {
+        contentList = null
+      }
+    }
+    if (!contentList) {
+      const totalPages = Number(local?.totalPages) || rows.length
+      const wholeFile = range.start === 1 && range.end >= totalPages
+      let source = doc.pdfPath
+      let fileSize = 0
+      try { fileSize = statSync(doc.pdfPath).size } catch { fileSize = 0 }
+      if (!wholeFile || fileSize > MINERU_MAX_FILE_BYTES) {
+        source = await splitPdfRange(pythonExe, doc.pdfPath, join(runtime.tmp, doc.docId + '.mineru-' + range.start + '-' + range.end + '.pdf'), range, report)
+      }
+      report('mineru:upload', { range: range.start + '-' + range.end, pages: range.end - range.start + 1 })
+      let parsed
+      try {
+        parsed = await client.parseFile({
+          filePath: source,
+          fileName: basename(doc.pdfPath),
+          modelVersion: settings.mineruModel,
+          language: settings.mineruLanguage,
+          shouldStop: stopped,
+          onProgress: event => report('mineru:' + String(event?.phase || 'wait').split(':')[0], {
+            range: range.start + '-' + range.end,
+            ...(event?.state ? { state: event.state } : {}),
+            ...(event?.progress ? { progress: event.progress } : {}),
+          }),
+        })
+      } catch (error) {
+        if (error?.name === 'AbortError' || stopped()) return { stopped: true, processed: 0, pages: rows.length }
+        if (error instanceof MineruError && (error.code === 'MINERU_QUOTA_EXHAUSTED' || error.code === 'MINERU_TOKEN_INVALID' || error.code === 'MINERU_TOKEN_EXPIRED')) {
+          throw new MineruDecisionError({
+            kind: error.code === 'MINERU_QUOTA_EXHAUSTED' ? 'quota' : 'token',
+            message: error.message + ' 是否改用本地 Ollama 继续？',
+            docId: doc.docId,
+            title: doc.title || '',
+            pagesNeeded,
+            pagesRemaining: Math.max(0, quota.remaining - apiPages),
+            rawCode: error.rawCode ?? null,
+          })
+        }
+        throw error
+      }
+      contentList = parsed.contentList
+      // 只有真正调用过 API 的页段才记账；缓存命中不重复扣额度。
+      apiPages += range.end - range.start + 1
+      try {
+        recordUsage(runtime.library, { pages: range.end - range.start + 1, files: 1, token })
+      } catch { /* 记账失败不影响解析 */ }
+      try {
+        ensureDirFor(cache)
+        writeFileSync(cache, JSON.stringify(contentList), 'utf8')
+      } catch { /* 缓存写不进去下次再调，不阻断 */ }
+    }
+    const pageTexts = pagesFromContentList(contentList)
+    for (const [pageIndex, text] of pageTexts.entries()) {
+      const originalPage = range.start + Number(pageIndex)
+      if (String(text ?? '').trim()) byPage.set(originalPage, String(text).trim())
+    }
+  }
+
+  let textPages = 0
+  let ocrPages = 0
+  let needsOcr = 0
+  let chars = 0
+  const merged = rows.map(row => {
+    const page = Number(row.page)
+    const mineruText = byPage.get(page)
+    if (mineruText) {
+      ocrPages += 1
+      chars += mineruText.length
+      return { ...row, text: mineruText, source: 'mineru', chars: mineruText.length }
+    }
+    const text = String(row.text ?? '')
+    chars += text.length
+    if (text.trim().length >= MIN_TEXT_CHARS) textPages += 1
+    else needsOcr += 1
+    return row
+  })
+  writeFileSync(pagesFile, merged.map(row => JSON.stringify(row)).join('\n') + (merged.length ? '\n' : ''), 'utf8')
+  report('mineru:merge', { pages: merged.length, mineruPages: ocrPages, needsOcr })
+  return {
+    extract: {
+      ...baseExtract,
+      textPages,
+      ocrPages,
+      needsOcr,
+      ocrCached: cacheHits,
+      chars,
+      mineruPages: apiPages,
+      mineruCacheHits: cacheHits,
+    },
+  }
+}
+
+
+
 /**
  * 单篇文献走完整条流水线。
- * @returns {Promise<object>} 写进 docs.jsonl 的条目
+ * @returns {Promise<object>} 写进 docs.jsonl 的条目；被停止时返回 `{ docId, stopped: true }`
  */
 export async function indexDocument(input) {
-  const { doc, settings, runtime, baseDir, pythonExe, force = false, previous = null, onProgress } = input
+  const { doc, settings, runtime, baseDir, pythonExe, force = false, previous = null, onProgress, shouldStop, ocrProviderOverride = null } = input
   if (!doc?.docId) throw new Error('doc.docId 必填')
   if (!existsSync(doc.pdfPath)) throw new Error('PDF 不存在：' + doc.pdfPath)
+  const stopFile = stopFilePath(runtime)
   const report = (phase, extra = {}) => {
     if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase, ...extra })
   }
+  const provider = resolveOcrProvider(settings, ocrProviderOverride)
 
   report('fingerprint')
   const stamp = await pdfFingerprint(doc, previous)
@@ -450,8 +773,12 @@ export async function indexDocument(input) {
   const metaFile = pageMetaPath(runtime, doc.docId)
   const cachedMeta = readJsonSafe(metaFile)
   // OCR 关闭时跑出来的页面文件不能复用：那些页当时是空的。提取模式与提取器版本
-  // 一起写进缓存元数据，换 OCR 配置或改提取语义都会自然重做。
-  const ocrMode = settings.ocrEnabled === false ? 'off' : String(settings.ocrModel || 'default')
+  // 一起写进缓存元数据，换 OCR 配置/后端或改提取语义都会自然重做。
+  const ocrMode = settings.ocrEnabled === false
+    ? 'off'
+    : provider === 'mineru'
+      ? 'mineru:' + String(settings.mineruModel || 'vlm') + ':' + String(settings.mineruScope || 'ocr-pages')
+      : String(settings.ocrModel || 'default')
   const reusable = !force && existsSync(pagesFile)
     && canReuseExtract(cachedMeta, { pdfSha1: stamp.pdfSha1, ocrMode })
 
@@ -459,6 +786,19 @@ export async function indexDocument(input) {
   if (reusable) {
     extract = cachedMeta
     report('extract:reuse', { pages: cachedMeta.pages, needsOcr: cachedMeta.needsOcr ?? 0 })
+  } else if (provider === 'mineru' && settings.ocrEnabled !== false) {
+    const result = await extractPagesViaMineru({ doc, settings, runtime, pythonExe, stamp, pagesFile, report, shouldStop, stopFile })
+    if (result?.stopped) {
+      report('stopped', { pages: result.pages ?? 0 })
+      return { docId: doc.docId, stopped: true, processed: result.processed ?? 0, pages: result.pages ?? 0, message: '已停止（MinerU 解析未完成，已处理的页段已缓存）' }
+    }
+    extract = result.extract
+    writeFileSync(metaFile, JSON.stringify({
+      ...extract,
+      extractor: extract.extractor ?? EXTRACTOR_VERSION,
+      pdfSha1: stamp.pdfSha1,
+      ocrMode,
+    }, null, 2), 'utf8')
   } else {
     report('extract')
     const pageTimeoutSeconds = Math.max(0, Math.round(Number(settings.ocrTimeoutMs ?? 0) / 1000))
@@ -471,6 +811,7 @@ export async function indexDocument(input) {
       '--host', settings.ollamaBaseUrl,
       '--dpi', String(settings.ocrDpi ?? 150),
       '--timeout', String(pageTimeoutSeconds),
+      '--stop-file', stopFile,
       ...(settings.ocrEnabled === false ? ['--no-ocr'] : []),
     ], {
       // 整篇不设硬性总超时（一本扫描书可能要跑很久），只靠"多久没输出"判定卡死。
@@ -483,6 +824,12 @@ export async function indexDocument(input) {
         report(phase, rest)
       },
     })
+    if (extract?.stopped === true) {
+      // 不写 pages meta：下次运行 must 重新抽这一篇。页 JSONL 与 OCR 缓存保留，
+      // 重跑时文本页秒过、已 OCR 的页命中缓存。
+      report('stopped', { processed: extract.processed ?? 0, pages: extract.pages ?? 0 })
+      return { docId: doc.docId, stopped: true, processed: extract.processed ?? 0, pages: extract.pages ?? 0, message: '已停止（当前篇未完成）' }
+    }
     writeFileSync(metaFile, JSON.stringify({
       ...extract,
       extractor: extract.extractor ?? EXTRACTOR_VERSION,
@@ -508,6 +855,7 @@ export async function indexDocument(input) {
     '--host', settings.ollamaBaseUrl,
     '--batch', String(Number(settings.embedBatch) || 8),
     '--replace-doc', doc.docId,
+    '--stop-file', stopFile,
   ], {
     timeoutMs: 6 * 60 * 60 * 1000,
     idleTimeoutMs: 15 * 60 * 1000,
@@ -518,6 +866,10 @@ export async function indexDocument(input) {
       if (chunk) report('embed:chunk', { chunksDone: chunk.done, chunksTotal: chunk.total })
     },
   })
+  if (embedded?.stopped === true) {
+    report('stopped', { chunks: chunked.chunks })
+    return { docId: doc.docId, stopped: true, chunks: chunked.chunks, message: '已停止（本篇向量化未完成）' }
+  }
 
   return {
     docId: doc.docId,
@@ -577,19 +929,47 @@ export function orderDocsForIndex(docs, previous, settings = {}) {
 }
 
 /**
+ * 这一篇本轮是否真的有事要做（分块/OCR/嵌入任一）。
+ *
+ * `orderDocsForIndex` 只排序，真正"会不会被跳过"要看 size+mtime+指纹+needsOcr；
+ * 面板的「待办第 j/m 篇」必须在开跑前就知道 m，所以这里用同一套判定先算一遍。
+ * stat 失败视为"要做"——真跑时会按失败记账，不让计数把错误藏起来。
+ * @returns {boolean}
+ */
+export function needsIndexWork(doc, previous, settings = {}) {
+  if (!previous) return true
+  if (settings.ocrEnabled !== false && Number(previous.needsOcr) > 0) return true
+  let info
+  try {
+    info = statSync(doc.pdfPath)
+  } catch {
+    return true
+  }
+  const expected = previous.pdfSha1
+    ? indexFingerprint({ pdfSha1: previous.pdfSha1, chunker: CHUNKER_VERSION, model: settings.embedModel })
+    : null
+  return !(expected && previous.fingerprint === expected
+    && previous.pdfSize === info.size && previous.pdfMtimeMs === info.mtimeMs)
+}
+
+/**
  * 全量/增量建索引。逐篇串行（OCR 与嵌入本来就吃满 CPU，并发只会互相抢）。
  * @returns {Promise<{total:number, processed:number, skipped:number, failed:number, chunks:number, errors:Array, seconds:number}>}
  */
 export async function buildIndex(input) {
-  const { docs, settings, runtime, baseDir, pythonExe, onProgress, shouldStop, force = false, limit = 0 } = input
+  const { docs, settings, runtime, baseDir, pythonExe, onProgress, shouldStop, force = false, limit = 0, ocrProviderOverride = null, onDocIndexed = null } = input
   const started = Date.now()
   const previous = new Map(readDocs(baseDir).map(item => [item.docId, item]))
   // 先排序再截断：limit 的语义是"本轮最多处理几篇"，应当落在待办优先顺序上，
   // 而不是按目录顺序取前几篇（那会总是选中已经索引过、本轮直接跳过的文献）。
   const ordered = orderDocsForIndex(docs, previous, settings)
   const selected = Number(limit) > 0 ? ordered.slice(0, Number(limit)) : ordered
-  const summary = { total: selected.length, processed: 0, skipped: 0, failed: 0, chunks: 0, pages: 0, ocrPages: 0, errors: [], seconds: 0 }
+  // 待办队列：开跑前先算"真的要做"的篇数，面板上的「待办第 j/m 篇」用它；
+  // docIndex/docTotal 继续表示本轮扫描位置，两个口径分开。
+  const queue = force ? selected.slice() : selected.filter(doc => needsIndexWork(doc, previous.get(doc.docId) ?? null, settings))
+  const summary = { total: selected.length, queueTotal: queue.length, queueProcessed: 0, processed: 0, skipped: 0, failed: 0, chunks: 0, pages: 0, ocrPages: 0, errors: [], indexedRecords: [], seconds: 0 }
   const seen = new Set()
+  let queueIndex = 0
 
   for (let index = 0; index < selected.length; index += 1) {
     const doc = selected[index]
@@ -619,9 +999,12 @@ export async function buildIndex(input) {
       if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'skip', index: index + 1, total: selected.length })
       continue
     }
+    queueIndex += 1
+    summary.queueProcessed = queueIndex
+    const where = { index: index + 1, total: selected.length, queueIndex, queueTotal: queue.length }
     try {
       if (typeof onProgress === 'function') {
-        onProgress({ docId: doc.docId, phase: 'start', index: index + 1, total: selected.length, title: doc.title, author: doc.author, year: doc.year })
+        onProgress({ docId: doc.docId, phase: 'start', ...where, title: doc.title, author: doc.author, year: doc.year })
       }
       const record = await indexDocument({
         doc,
@@ -631,25 +1014,185 @@ export async function buildIndex(input) {
         pythonExe,
         force,
         previous: before,
-        // 把"第几篇/共几篇/标题"附到每个进度事件上，面板才能显示当前文献。
+        shouldStop,
+        ocrProviderOverride,
+        // 把"第几篇/共几篇/标题"与待办位置都附到每个进度事件上，面板才能同时显示
+        // "本轮扫到第 i/n 篇"和"待办做到第 j/m 篇"。
         onProgress: event => {
           if (typeof onProgress !== 'function') return
-          onProgress({ ...event, index: index + 1, total: selected.length, title: doc.title, author: doc.author, year: doc.year })
+          onProgress({ ...event, ...where, title: doc.title, author: doc.author, year: doc.year })
         },
       })
+      if (record?.stopped) {
+        summary.stopped = true
+        break
+      }
       upsertDocs(baseDir, [record])
       previous.set(record.docId, record)
       seen.add(record.docId)
+      // 每篇索引完立刻回调一次：控制器据此刷新该篇笔记的「索引状态」。
+      // 旧实现只在整轮结束时批量刷新，几小时的长任务里所有笔记都停在
+      // "未索引（排队中）"，看起来像卡住了。
+      if (typeof onDocIndexed === 'function') {
+        try {
+          onDocIndexed(record)
+        } catch {
+          // 状态块写失败不能影响索引本身；整轮结束时还有一次兜底刷新。
+        }
+      }
+      summary.indexedRecords.push(record)
       summary.processed += 1
       summary.chunks += Number(record.chunks) || 0
       summary.pages += Number(record.pages) || 0
       summary.ocrPages += Number(record.ocrPages) || 0
     } catch (error) {
+      // MinerU 额度/Token 需要用户决定：不记失败，把决策交给宿主面板。
+      if (error?.code === 'MINERU_DECISION') {
+        summary.decision = error.payload || { kind: 'quota', message: String(error?.message || '') }
+        break
+      }
       summary.failed += 1
       summary.errors.push({ docId: doc.docId, error: String(error?.message || error) })
-      if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'error', index: index + 1, total: selected.length, title: doc.title, error: String(error?.message || error) })
+      if (typeof onProgress === 'function') onProgress({ docId: doc.docId, phase: 'error', ...where, title: doc.title, error: String(error?.message || error) })
     }
     summary.seconds = Math.round((Date.now() - started) / 1000)
+  }
+  summary.seconds = Math.round((Date.now() - started) / 1000)
+  return summary
+}
+
+/**
+ * 可入库的补充材料扩展名。
+ *
+ * Zotero 的 `.zotero-ft-cache`、`.json`、`.zotero-reader-state` 是内部缓存，
+ * 不是补充材料；视频不转文本。这里只列真正能抽文本的类型。
+ */
+export const SUPPLEMENTARY_INDEX_EXT = Object.freeze([
+  '.md', '.txt', '.csv', '.html', '.htm', '.docx', '.pptx', '.xlsx',
+])
+
+/** 补充材料条目是否可入库；返回 null 表示可入库，否则给出跳过原因。 */
+export function supplementarySkipReason(entry) {
+  if (!entry || !entry.rel) return '没有库内路径'
+  const at = String(entry.rel).lastIndexOf('.')
+  const ext = at >= 0 ? String(entry.rel).slice(at).toLowerCase() : ''
+  if (ext === '.pdf') return 'PDF 补充材料由镜像转成 Markdown 后再入库（见补充材料解析产物）'
+  if (!SUPPLEMENTARY_INDEX_EXT.includes(ext)) return '暂不支持解析 ' + (ext || '无扩展名') + ' 文件'
+  return null
+}
+
+/** 补充材料的 docId：`<mainDocId>-sNN`，与主条目可分、排序稳定。 */
+export function supplementaryDocId(mainDocId, num) {
+  return String(mainDocId ?? '') + '-s' + String(Math.max(1, Number(num) || 1)).padStart(2, '0')
+}
+
+/** 从镜像记录里列出本轮可入库的补充材料目标。 */
+export function supplementaryTargets(doc) {
+  const list = Array.isArray(doc?.supplementary) ? doc.supplementary : []
+  return list
+    .map((entry, index) => ({ entry, num: Number(entry?.num) || index + 1 }))
+    .filter(item => supplementarySkipReason(item.entry) === null)
+    .map(item => ({
+      rel: String(item.entry.rel),
+      source: String(item.entry.source ?? ''),
+      kind: String(item.entry.kind ?? 'copy'),
+      num: item.num,
+      docId: supplementaryDocId(doc.docId, item.num),
+    }))
+}
+
+/**
+ * 补充材料建索引：主 PDF 之外的补充文件也进同一向量库。
+ *
+ * 一篇主文献的补充材料各占一个 docId（`<main>-sNN`），记录里带 `parentDocId`
+ * 与父笔记路径，检索引文仍指向父笔记。逐条串行，机制与主流程一致（指纹跳、
+ * 分块不跨页、`--replace-doc` 原地覆盖）。
+ *
+ * @returns {Promise<{total:number, processed:number, skipped:number, failed:number, chunks:number, errors:Array, records:Array, seconds:number}>}
+ */
+export async function buildSupplementaryIndex(input) {
+  const { vault, docs, settings, runtime, baseDir, pythonExe, onProgress, shouldStop } = input
+  const started = Date.now()
+  const previous = new Map(readDocs(baseDir).map(item => [item.docId, item]))
+  const summary = { total: 0, processed: 0, skipped: 0, failed: 0, chunks: 0, errors: [], records: [], seconds: 0 }
+  const model = settings.embedModel
+  for (const doc of Array.isArray(docs) ? docs : []) {
+    if (typeof shouldStop === 'function' && shouldStop()) {
+      summary.stopped = true
+      break
+    }
+    for (const target of supplementaryTargets(doc)) {
+      if (typeof shouldStop === 'function' && shouldStop()) {
+        summary.stopped = true
+        break
+      }
+      summary.total += 1
+      const sourcePath = join(String(vault ?? ''), target.rel)
+      if (!existsSync(sourcePath)) {
+        summary.failed += 1
+        summary.errors.push({ docId: target.docId, error: '补充材料文件不存在：' + sourcePath })
+        continue
+      }
+      try {
+        const pdfSha1 = await sha1File(sourcePath)
+        const fingerprint = indexFingerprint({ pdfSha1, chunker: CHUNKER_VERSION, model })
+        const before = previous.get(target.docId) ?? null
+        if (before && before.fingerprint === fingerprint && before.parentDocId === doc.docId) {
+          summary.skipped += 1
+          continue
+        }
+        if (typeof onProgress === 'function') onProgress({ docId: target.docId, phase: 'supplement', rel: target.rel, parentDocId: doc.docId })
+        const pagesFile = join(runtime.pages, target.docId + '.jsonl')
+        const extracted = await runJson(pythonExe, scriptPath('doc_text.py'), [
+          '--in', sourcePath,
+          '--doc-id', target.docId,
+          '--out', pagesFile,
+        ], { timeoutMs: 30 * 60 * 1000, idleTimeoutMs: 5 * 60 * 1000 })
+        const chunksFile = join(runtime.tmp, target.docId + '.chunks.jsonl')
+        const chunked = await runJson(pythonExe, scriptPath('chunk.py'), [
+          '--in', pagesFile,
+          '--doc-id', target.docId,
+          '--out', chunksFile,
+          '--target-chars', String(Number(settings.chunkChars) || DEFAULT_CHUNK_CHARS),
+        ], { timeoutMs: 30 * 60 * 1000, idleTimeoutMs: 10 * 60 * 1000 })
+        const embedded = await runJson(pythonExe, scriptPath('embed.py'), [
+          '--base-dir', baseDir,
+          '--chunks', chunksFile,
+          '--model', model,
+          '--host', settings.ollamaBaseUrl,
+          '--batch', String(Number(settings.embedBatch) || 8),
+          '--replace-doc', target.docId,
+        ], { timeoutMs: 6 * 60 * 60 * 1000, idleTimeoutMs: 15 * 60 * 1000 })
+        const record = {
+          docId: target.docId,
+          parentDocId: doc.docId,
+          supplementary: { num: target.num, rel: target.rel, source: target.source, kind: target.kind },
+          citekey: doc.citekey ?? '',
+          title: (doc.title || doc.docId) + ' · 补充材料 ' + String(target.num).padStart(2, '0'),
+          author: doc.author ?? '',
+          year: doc.year ?? '',
+          pdfPath: sourcePath,
+          pdfStem: basename(target.rel).replace(/\.[^.]+$/i, ''),
+          notePath: doc.notePath ?? '',
+          pages: extracted.pages ?? extracted.totalPages ?? 0,
+          textPages: extracted.textPages ?? 0,
+          chunks: chunked.chunks ?? 0,
+          chars: chunked.chars ?? 0,
+          indexDir: embedded.indexDir ?? '',
+          indexModel: model,
+          fingerprint,
+          indexedAt: new Date().toISOString(),
+        }
+        upsertDocs(baseDir, [record])
+        previous.set(record.docId, record)
+        summary.records.push(record)
+        summary.processed += 1
+        summary.chunks += Number(record.chunks) || 0
+      } catch (error) {
+        summary.failed += 1
+        summary.errors.push({ docId: target.docId, error: String(error?.message || error) })
+      }
+    }
   }
   summary.seconds = Math.round((Date.now() - started) / 1000)
   return summary

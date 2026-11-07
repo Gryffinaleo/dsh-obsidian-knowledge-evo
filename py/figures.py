@@ -234,14 +234,16 @@ def _by_layout(page, out_dir, weights, page_no, dpi):
     return figures
 
 
-def extract(path, out_dir, pages, dpi, fallback_page, min_area_ratio, layout_weights):
+def extract(path, out_dir, pages, dpi, fallback_page, min_area_ratio, layout_weights, captions=False):
     doc = pymupdf.open(path)
     os.makedirs(out_dir, exist_ok=True)
     out = []
     for page_no in pages:
         page = doc[page_no - 1]
         scanned = len((page.get_text("text") or "").strip()) < 40
-        rows = None if scanned else _page_text_blocks(page)
+        # 版面分析（pymupdf.layout 的神经网络模型）在 CPU 上约 1 秒/页，
+        # 一篇 300+ 页的标准能吃掉好几分钟。只有显式要求图注时才跑。
+        rows = None if (scanned or not captions) else _page_text_blocks(page)
         used = set()
         found = [] if scanned else _embedded(doc, page, out_dir, rows, used, page_no, min_area_ratio)
         if not found and layout_weights:
@@ -311,6 +313,8 @@ def main(argv):
     ap.add_argument("--pages", default="")
     ap.add_argument("--dpi", type=int, default=150)
     ap.add_argument("--fallback-page", action="store_true")
+    ap.add_argument("--captions", action="store_true",
+                    help="用 pymupdf.layout 做图注识别（CPU 上约 1 秒/页，默认关）")
     ap.add_argument("--min-area-ratio", type=float, default=0.02)
     ap.add_argument("--layout-model", default="")
     args = ap.parse_args(argv)
@@ -318,7 +322,7 @@ def main(argv):
     total = doc.page_count
     doc.close()
     pages = parse_pages(args.pages, total)
-    emit(extract(args.pdf, args.out_dir, pages, args.dpi, args.fallback_page, args.min_area_ratio, args.layout_model))
+    emit(extract(args.pdf, args.out_dir, pages, args.dpi, args.fallback_page, args.min_area_ratio, args.layout_model, args.captions))
     return 0
 
 

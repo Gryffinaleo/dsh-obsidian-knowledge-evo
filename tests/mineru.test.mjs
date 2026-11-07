@@ -1,0 +1,425 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  MineruClient,
+  MineruError,
+  classifyMineruCode,
+  contentListFromZip,
+  pagesFromContentList,
+  readZipEntries,
+} from '../dist/library/mineru-client.js'
+import {
+  emptyUsage,
+  localDayKey,
+  quotaView,
+  readUsage,
+  recordUsage,
+  tokenExpiry,
+  tokenFingerprint,
+  writeUsage,
+} from '../dist/library/mineru-quota.js'
+import {
+  MineruDecisionError,
+  groupPageRanges,
+  resolveOcrProvider,
+} from '../dist/library/pipeline.js'
+import { clearSettingsOverride, readSettingsOverride, resolveLibrarySettings, writeSettingsOverride } from '../dist/library/settings.js'
+import { mineruView, promptView, settingsView, tokenExpiryView } from '../dist/library/ui.js'
+
+function tempDir(tag) {
+  return mkdtempSync(join(tmpdir(), 'oke-mineru-' + tag + '-'))
+}
+
+/** 最小 ZIP（store 方法，无压缩、不校验 CRC）——只给 readZipEntries 用。 */
+function buildStoreZip(files) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const [name, content] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name, 'utf8')
+    const data = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8')
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0, 6)
+    local.writeUInt16LE(0, 8) // store
+    local.writeUInt32LE(0, 14)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(nameBuf.length, 26)
+    local.writeUInt16LE(0, 28)
+    locals.push(local, nameBuf, data)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0, 8)
+    central.writeUInt16LE(0, 10) // store
+    central.writeUInt32LE(0, 16)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(nameBuf.length, 28)
+    central.writeUInt32LE(offset, 42)
+    centrals.push(central, nameBuf)
+    offset += 30 + nameBuf.length + data.length
+  }
+  const cd = Buffer.concat(centrals)
+  const localPart = Buffer.concat(locals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(Object.keys(files).length, 8)
+  eocd.writeUInt16LE(Object.keys(files).length, 10)
+  eocd.writeUInt32LE(cd.length, 12)
+  eocd.writeUInt32LE(localPart.length, 16)
+  return Buffer.concat([localPart, cd, eocd])
+}
+
+function fakeFetch(routes) {
+  const calls = []
+  const impl = async (url, init = {}) => {
+    calls.push({ url: String(url), method: String(init.method || 'GET'), body: init.body })
+    for (const route of routes) {
+      if (route.match(String(url), String(init.method || 'GET'))) {
+        const result = await route.reply(String(url), init)
+        callCount[route.name] = (callCount[route.name] || 0) + 1
+        return result
+      }
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const callCount = {}
+  return { impl, calls, callCount }
+}
+
+test('额度账本：按本地日累计、跨天归零并保留历史、Token 指纹不外泄', () => {
+  const dir = tempDir('quota')
+  try {
+    const now = new Date(2026, 10, 7, 10, 0, 0).getTime()
+    assert.deepEqual(readUsage(dir, now), { ...emptyUsage(now), history: [] })
+    const first = recordUsage(dir, { pages: 120, files: 1, token: 'token-abc', now })
+    assert.equal(first.day, '2026-11-07')
+    assert.equal(first.pages, 120)
+    assert.equal(first.files, 1)
+    assert.equal(first.tokenFingerprint, tokenFingerprint('token-abc'))
+    const second = recordUsage(dir, { pages: 30, token: 'token-abc', now })
+    assert.equal(second.pages, 150)
+    assert.equal(second.files, 2)
+    const view = quotaView(dir, 200, now)
+    assert.equal(view.pages, 150)
+    assert.equal(view.limit, 200)
+    assert.equal(view.remaining, 50)
+    assert.equal(view.exhausted, false)
+    // 第二天同一时间：当日归零，昨日进入历史
+    const nextDay = new Date(2026, 10, 8, 9, 0, 0).getTime()
+    const rolled = readUsage(dir, nextDay)
+    assert.equal(rolled.day, '2026-11-08')
+    assert.equal(rolled.pages, 0)
+    assert.deepEqual(rolled.history.map(row => row.day), ['2026-11-07'])
+    assert.equal(quotaView(dir, 200, nextDay).remaining, 200)
+    // 落盘后再读仍一致
+    writeUsage(dir, rolled)
+    assert.equal(readUsage(dir, nextDay).pages, 0)
+    assert.equal(localDayKey(now), '2026-11-07')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Token 指纹 / JWT 到期时间：非 JWT 返回 null', () => {
+  assert.equal(tokenFingerprint(''), '')
+  assert.match(tokenFingerprint('abc'), /^[0-9a-f]{12}$/)
+  assert.equal(tokenExpiry('not-a-jwt'), null)
+  const payload = Buffer.from(JSON.stringify({ exp: 1893456000 }), 'utf8').toString('base64url')
+  const expires = tokenExpiry('header.' + payload + '.sig')
+  assert.equal(expires, new Date(1893456000 * 1000).toISOString())
+})
+
+test('Token 到期视图：JWT 用真实 exp，opaque Token 按保存时间 + 90 天估算', () => {
+  const payload = Buffer.from(JSON.stringify({ exp: 1893456000 }), 'utf8').toString('base64url')
+  const fromJwt = tokenExpiryView('header.' + payload + '.sig', '2020-01-01T00:00:00.000Z')
+  assert.equal(fromJwt.estimated, false)
+  assert.equal(fromJwt.at, new Date(1893456000 * 1000).toISOString())
+
+  const opaque = tokenExpiryView('sk-1NWFDdfHc9ywexKzEFRo8VZhvdorL6UIKgy0s5CmNsEa2si3', '2026-11-07T08:46:00.000Z')
+  assert.equal(opaque.estimated, true)
+  assert.equal(opaque.at, new Date(Date.parse('2026-11-07T08:46:00.000Z') + 90 * 86400000).toISOString())
+
+  // 环境变量提供的 Token 没有保存时间：到期未知，不能瞎报一个日期。
+  const unknown = tokenExpiryView('sk-env', '')
+  assert.equal(unknown.at, null)
+  assert.equal(unknown.estimated, false)
+})
+
+test('settingsView 去敏同时给出 90 天估算到期时间', () => {
+  const view = settingsView({
+    mineruApiToken: 'sk-opaque',
+    mineruTokenSetAt: '2026-11-07T08:46:00.000Z',
+  })
+  assert.equal(view.mineruApiTokenSet, true)
+  assert.doesNotMatch(JSON.stringify(view), /sk-opaque/)
+  assert.equal(view.mineruTokenExpiresEstimated, true)
+  assert.equal(view.mineruTokenExpiresAt, new Date(Date.parse('2026-11-07T08:46:00.000Z') + 90 * 86400000).toISOString())
+})
+
+test('MinerU 错误码映射：Token/额度是致命决策，页数/体积是单篇失败', () => {
+  assert.equal(classifyMineruCode('A0202').code, 'MINERU_TOKEN_INVALID')
+  assert.equal(classifyMineruCode('A0211').code, 'MINERU_TOKEN_EXPIRED')
+  assert.equal(classifyMineruCode('-60018').code, 'MINERU_QUOTA_EXHAUSTED')
+  assert.equal(classifyMineruCode('-60006').code, 'MINERU_TOO_MANY_PAGES')
+  assert.equal(classifyMineruCode('-60005').code, 'MINERU_FILE_TOO_LARGE')
+  assert.match(classifyMineruCode('-60010').message, /解析失败/)
+})
+
+test('OCR 后端解析：auto 看 Token，显式与运行期覆盖优先', () => {
+  assert.equal(resolveOcrProvider({ ocrProvider: 'auto', mineruApiToken: '' }), 'ollama')
+  assert.equal(resolveOcrProvider({ ocrProvider: 'auto', mineruApiToken: 't' }), 'mineru')
+  assert.equal(resolveOcrProvider({ ocrProvider: 'ollama', mineruApiToken: 't' }), 'ollama')
+  assert.equal(resolveOcrProvider({ ocrProvider: 'mineru', mineruApiToken: '' }), 'mineru')
+  assert.equal(resolveOcrProvider({ ocrProvider: 'mineru', mineruApiToken: 't' }, 'ollama'), 'ollama')
+})
+
+test('缺文本页段：连续页合并、不夹带文本页、单段不超过上限', () => {
+  assert.deepEqual(groupPageRanges([5, 6, 7, 9, 20], 200), [
+    { start: 5, end: 7 },
+    { start: 9, end: 9 },
+    { start: 20, end: 20 },
+  ])
+  assert.deepEqual(groupPageRanges([1, 2, 3, 4, 5], 2), [
+    { start: 1, end: 2 },
+    { start: 3, end: 4 },
+    { start: 5, end: 5 },
+  ])
+  assert.deepEqual(groupPageRanges([], 200), [])
+  assert.deepEqual(groupPageRanges([7, 7, 8], 200), [{ start: 7, end: 8 }])
+})
+
+test('ZIP 读取与内容列表：按 page_idx 还原每页文本', () => {
+  const contentList = [
+    { type: 'text', page_idx: 0, text: '第一页正文' },
+    { type: 'table', page_idx: 0, table_caption: ['表 1'], table_body: '<table><tr><td>1</td></tr></table>' },
+    { type: 'image', page_idx: 1, image_caption: ['图 1'] },
+    { type: 'text', page_idx: 2, text: '第三页正文' },
+  ]
+  const zip = buildStoreZip({ 'abc_content_list.json': JSON.stringify(contentList) })
+  const entries = readZipEntries(zip, name => name.endsWith('content_list.json'))
+  assert.equal(entries.size, 1)
+  const parsed = contentListFromZip(zip)
+  assert.equal(parsed.length, 4)
+  const pages = pagesFromContentList(parsed)
+  assert.match(pages.get(0), /第一页正文/)
+  assert.match(pages.get(0), /表 1/)
+  assert.match(pages.get(1), /图 1/)
+  assert.match(pages.get(2), /第三页正文/)
+})
+
+test('MinerU 客户端：申请上传→PUT→轮询→下载 zip；token 缺失直接拒绝', async () => {
+  const dir = tempDir('client')
+  try {
+    const file = join(dir, 'chunk.pdf')
+    writeFileSync(file, Buffer.from('%PDF-1.4 test'))
+    const zip = buildStoreZip({
+      'x_content_list.json': JSON.stringify([{ type: 'text', page_idx: 0, text: 'MinerU 识别文本' }]),
+    })
+    const routes = [
+      {
+        name: 'create',
+        match: (url, method) => method === 'POST' && url.endsWith('/api/v4/file-urls/batch'),
+        reply: () => Response.json({ code: 0, data: { batch_id: 'b1', file_urls: ['https://upload.example/put/1'] } }),
+      },
+      {
+        name: 'upload',
+        match: (url, method) => method === 'PUT' && url === 'https://upload.example/put/1',
+        reply: () => new Response('', { status: 200 }),
+      },
+      {
+        name: 'poll',
+        match: (url, method) => method === 'GET' && url.includes('/api/v4/extract-results/batch/b1'),
+        reply: () => Response.json({
+          code: 0,
+          data: { extract_result: [{ task_id: 't1', state: 'done', full_zip_url: 'https://cdn.example/result.zip' }] },
+        }),
+      },
+      {
+        name: 'zip',
+        match: (url, method) => method === 'GET' && url === 'https://cdn.example/result.zip',
+        reply: () => new Response(zip, { status: 200 }),
+      },
+    ]
+    const fake = fakeFetch(routes)
+    const client = new MineruClient({
+      baseUrl: 'https://mineru.example',
+      token: 'token-1',
+      fetchImpl: fake.impl,
+      pollIntervalMs: 1,
+      sleepImpl: async () => {},
+    })
+    const result = await client.parseFile({ filePath: file, fileName: 'x.pdf', modelVersion: 'vlm', language: 'ch' })
+    assert.equal(result.batchId, 'b1')
+    assert.equal(result.taskId, 't1')
+    assert.equal(result.pages.get(0), 'MinerU 识别文本')
+    assert.equal(fake.callCount.create, 1)
+    assert.equal(fake.callCount.poll, 1)
+    assert.equal(fake.callCount.zip, 1)
+    // 请求头里有 Bearer，但测试输出不包含 Token 明文以外的敏感字段
+    assert.equal(fake.calls[0].method, 'POST')
+
+    const noToken = new MineruClient({ baseUrl: 'https://mineru.example', token: '' })
+    await assert.rejects(
+      () => noToken.parseFile({ filePath: file, fileName: 'x.pdf' }),
+      error => error instanceof MineruError && error.code === 'MINERU_TOKEN_INVALID',
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('MinerU 轮询 failed 会映射成可操作错误', async () => {
+  const dir = tempDir('failed')
+  try {
+    const file = join(dir, 'chunk.pdf')
+    writeFileSync(file, Buffer.from('%PDF'))
+    const routes = [
+      { name: 'create', match: (url, method) => method === 'POST', reply: () => Response.json({ code: 0, data: { batch_id: 'b2', file_urls: ['https://u/1'] } }) },
+      { name: 'upload', match: (url, method) => method === 'PUT', reply: () => new Response('', { status: 200 }) },
+      {
+        name: 'poll',
+        match: (url, method) => method === 'GET',
+        reply: () => Response.json({ code: 0, data: { extract_result: [{ task_id: 't2', state: 'failed', err_code: -60010, err_msg: '解析失败' }] } }),
+      },
+    ]
+    const fake = fakeFetch(routes)
+    const client = new MineruClient({ baseUrl: 'https://mineru.example', token: 't', fetchImpl: fake.impl, sleepImpl: async () => {} })
+    await assert.rejects(
+      () => client.parseFile({ filePath: file, fileName: 'x.pdf' }),
+      error => error instanceof MineruError && error.code === 'MINERU_PARSE_FAILED' && /解析失败/.test(error.message),
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('MinerU 决策错误：携带页数与剩余额度，交给面板气泡', () => {
+  const error = new MineruDecisionError({ kind: 'quota', pagesNeeded: 20, pagesRemaining: 3, dailyLimit: 2000 })
+  assert.equal(error.code, 'MINERU_DECISION')
+  assert.equal(error.payload.pagesNeeded, 20)
+  assert.match(error.message, /确认/)
+})
+
+test('设置：Token 只存覆盖文件、视图不回显明文、可清除', () => {
+  const lib = tempDir('settings')
+  try {
+    writeSettingsOverride(lib, { mineruApiToken: 'secret-token-1', ocrProvider: 'mineru', mineruDailyPageLimit: 300 })
+    const resolved = resolveLibrarySettings(undefined, { vaultPath: '', zoteroDataDir: '' })
+    // 注：resolve 的 override 目录来自 vaultPath；这里直接检查覆盖文件与 settingsView 的去敏行为。
+    assert.equal(readSettingsOverride(lib).mineruApiToken, 'secret-token-1')
+    const view = settingsView({ ...resolved, mineruApiToken: 'secret-token-1' })
+    assert.equal(Object.prototype.hasOwnProperty.call(view, 'mineruApiToken'), false)
+    assert.equal(view.mineruApiTokenSet, true)
+    assert.match(view.mineruTokenFingerprint, /^[0-9a-f]{12}$/)
+    clearSettingsOverride(lib, ['mineruApiToken'])
+    assert.equal(Object.prototype.hasOwnProperty.call(readSettingsOverride(lib), 'mineruApiToken'), false)
+  } finally {
+    rmSync(lib, { recursive: true, force: true })
+  }
+})
+
+test('控制器：回答 MinerU 决策——选否则暂停自动同步并清空气泡', async () => {
+  const { createLibraryController } = await import('../dist/library/controller.js')
+  const { readState, updateState } = await import('../dist/library/state.js')
+  const vault = tempDir('decision')
+  try {
+    const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+    const controller = createLibraryController({
+      ctx: {},
+      vaultPath: vault,
+      libraryDir,
+      settings: {
+        zoteroDataDir: '', embedModel: 'bge-m3:latest', ocrModel: 'deepseek-ocr:latest',
+        ollamaBaseUrl: 'http://127.0.0.1:1', mineruApiToken: 'fake', mineruDecisionTimeoutMs: 0,
+      },
+    })
+    updateState(libraryDir, {
+      pendingDecision: { kind: 'quota', message: '额度不足', at: new Date().toISOString(), pagesNeeded: 10, pagesRemaining: 1 },
+    })
+    assert.equal(controller.pendingDecision().kind, 'quota')
+    const stop = controller.respondToMineruDecision(false)
+    assert.equal(stop.action, 'stopped')
+    assert.equal(controller.pendingDecision(), null)
+    assert.equal(readState(libraryDir).paused, true)
+
+    // 选"是"：清空气泡，返回 continue（真正的续跑由面板触发 index）
+    updateState(libraryDir, {
+      pendingDecision: { kind: 'token', message: 'Token 无效', at: new Date().toISOString() },
+      paused: false,
+    })
+    const cont = controller.respondToMineruDecision(true)
+    assert.equal(cont.action, 'continue')
+    assert.equal(controller.pendingDecision(), null)
+    assert.equal(readState(libraryDir).paused, false)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('Snapshot：pendingDecision 转成 prompt 气泡，mineru 视图标记 waiting', async () => {
+  const { buildSnapshot } = await import('../dist/library/ui.js')
+  const vault = tempDir('prompt')
+  try {
+    const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+    const baseDir = join(vault, '04Embedded-vector')
+    mkdirSync(libraryDir, { recursive: true })
+    mkdirSync(baseDir, { recursive: true })
+    const pending = {
+      kind: 'quota', message: '额度不足，是否改用 Ollama？', docId: 'SCAN0001', title: '扫描测试',
+      pagesNeeded: 20, pagesRemaining: 3, dailyLimit: 2000, day: '2026-11-07',
+      rawCode: '-60018', at: '2026-11-07T06:00:00.000Z',
+    }
+    const controller = {
+      vaultPath: vault,
+      libraryDir,
+      baseDir,
+      busy: null,
+      state: () => ({ paused: false, pendingDecision: pending }),
+      settings: resolveLibrarySettings({ ollamaBaseUrl: 'http://127.0.0.1:1' }, { vaultPath: vault, zoteroDataDir: '' }),
+    }
+    const snapshot = await buildSnapshot(controller)
+    assert.equal(snapshot.prompt.kind, 'quota')
+    assert.equal(snapshot.prompt.pagesNeeded, 20)
+    assert.equal(snapshot.prompt.pagesRemaining, 3)
+    assert.equal(snapshot.mineru.waiting, true)
+    assert.equal(Object.prototype.hasOwnProperty.call(snapshot.mineru, 'mineruApiToken'), false)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('面板视图：MinerU 额度与待确认气泡字段（绝不含 Token）', () => {
+  const dir = tempDir('view')
+  try {
+    const controller = {
+      libraryDir: dir,
+      mineruStatus: () => ({
+        provider: 'mineru', enabled: true, tokenSet: true, tokenFingerprint: 'abcdef123456',
+        tokenExpiresAt: '2027-01-01T00:00:00.000Z', day: '2026-11-07', pagesToday: 10,
+        filesToday: 1, dailyPageLimit: 2000, remainingPages: 1990, exhausted: false,
+        resetAt: '2026-11-08T00:00:00.000Z', waiting: true, lastError: '额度不足',
+      }),
+    }
+    const fromController = mineruView(controller, {}, {})
+    assert.equal(fromController.tokenSet, true)
+    assert.equal(fromController.remainingPages, 1990)
+    assert.equal(Object.prototype.hasOwnProperty.call(fromController, 'mineruApiToken'), false)
+    const fromSettings = mineruView({ libraryDir: dir }, { mineruApiToken: 'secret', ocrProvider: 'auto' }, {})
+    assert.equal(fromSettings.enabled, true)
+    assert.equal(fromSettings.tokenSet, true)
+    assert.equal(Object.prototype.hasOwnProperty.call(fromSettings, 'mineruApiToken'), false)
+    const prompt = promptView({ kind: 'quota', message: '额度不足', docId: 'A', pagesNeeded: 20, pagesRemaining: 3, dailyLimit: 2000 })
+    assert.equal(prompt.kind, 'quota')
+    assert.equal(prompt.pagesNeeded, 20)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

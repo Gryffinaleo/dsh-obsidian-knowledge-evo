@@ -186,7 +186,25 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
       pendingEvents: 0,
       lastEventAt: '2025-11-05T02:11:00.000Z',
       lastSyncAt: '2025-11-05T02:10:00.000Z',
+      interrupted: null,
     })
+    // 队列口径：假控制器没有 indexDocs()，退化为"已索引 = 全库"，镜像记录为 0。
+    assert.deepEqual({
+      totalDocs: snapshot.queue.totalDocs,
+      indexedDocs: snapshot.queue.indexedDocs,
+      pendingOcrDocs: snapshot.queue.pendingOcrDocs,
+      pendingOcrPages: snapshot.queue.pendingOcrPages,
+      remainingDocs: snapshot.queue.remainingDocs,
+      mirrorDocs: snapshot.queue.mirrorDocs,
+    }, {
+      totalDocs: 2,
+      indexedDocs: 2,
+      pendingOcrDocs: 2,
+      pendingOcrPages: 15,
+      remainingDocs: 2,
+      mirrorDocs: 0,
+    })
+    assert.ok(snapshot.queue.etaHours > 0)
     assert.deepEqual(snapshot.index, {
       name: 'bge-m3-latest-1024',
       count: 42,
@@ -207,6 +225,7 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
       failedPages: snapshot.ocr.failedPages,
       givenUpPages: snapshot.ocr.givenUpPages,
       secPerPage: snapshot.ocr.secPerPage,
+      rateSource: snapshot.ocr.rateSource,
       etaHours: snapshot.ocr.etaHours,
       running: snapshot.ocr.running,
     }, {
@@ -217,6 +236,7 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
       givenUpPages: 0,
       secPerPage: 60,
       etaHours: 0.3,
+      rateSource: 'measured',
       running: true,
     })
     // 还没有 progress.json → progress 为 null
@@ -233,12 +253,19 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
     assert.equal(latest.ocrPages, 3)
     assert.equal(latest.pendingPages, 15)
     assert.ok(Math.abs(latest.t - Date.now()) < 5000)
-    // settings 严格是契约里的 15 个键
+    // settings 严格是契约字段；MinerU Token 明文不在其中，只暴露"已配置/到期/指纹"。
     assert.deepEqual(Object.keys(snapshot.settings).sort(), [
       'autoSyncOnStart', 'chunkChars', 'debounceMs', 'embedBatch', 'embedModel',
-      'layoutModelPath', 'ocrDpi', 'ocrEnabled', 'ocrModel', 'ocrStallTimeoutMs',
+      'figureCaptions', 'figurePageFallback', 'layoutModelPath', 'mineruApiTokenSet', 'mineruBaseUrl', 'mineruDailyPageLimit',
+      'mineruDecisionTimeoutMs', 'mineruLanguage', 'mineruMaxPagesPerRequest',
+      'mineruModel', 'mineruPollIntervalMs', 'mineruRequestTimeoutMs', 'mineruScope',
+      'mineruTokenExpiresAt', 'mineruTokenExpiresEstimated', 'mineruTokenFingerprint',
+      'mineruTokenSetAt',
+      'ocrDpi', 'ocrEnabled', 'ocrModel', 'ocrProvider', 'ocrStallTimeoutMs',
       'ocrTimeoutMs', 'ollamaBaseUrl', 'pythonExe', 'vaultPath', 'zoteroDataDir',
     ])
+    assert.equal(snapshot.settings.mineruApiTokenSet, false)
+    assert.equal(snapshot.settings.ocrProvider, 'auto')
     assert.equal(snapshot.settings.ocrDpi, LIBRARY_DEFAULTS.ocrDpi)
     assert.equal(snapshot.settings.embedModel, 'bge-m3:latest')
     // Ollama 不可用 → 空数组而不是报错
@@ -275,12 +302,83 @@ test('Snapshot：没有索引时 index 退化为 0 / null', async () => {
     })
     assert.deepEqual(snapshot.ocr, {
       pendingPages: 0, donePages: 0, pendingDocs: 0, failedPages: 0, givenUpPages: 0,
-      secPerPage: null, etaHours: null,
+      secPerPage: null, etaHours: null, rateSource: null,
       running: false, lastAdvanceAt: null, advancePerHour: null,
     })
     // 空库也会写入第一条趋势采样
     assert.equal(snapshot.trend.length, 1)
     assert.deepEqual(snapshot.trend[0].docs, 0)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('Snapshot.queue：同步到一半（state.docs 只有 1 篇）也必须报全库 371，而不是 1', async () => {
+  const vault = tempDir('partial-mirror')
+  const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+  const baseDir = join(vault, '04Embedded-vector')
+  try {
+    mkdirSync(libraryDir, { recursive: true })
+    mkdirSync(baseDir, { recursive: true })
+    const docs = Array.from({ length: 371 }, (_, index) => ({ docId: 'D' + String(index).padStart(7, '0'), pdfPath: 'p', pdfStem: 's' }))
+    const controller = {
+      vaultPath: vault,
+      libraryDir,
+      baseDir,
+      busy: 'sync',
+      // indexDocs 是"全库发现"；镜像进行中 state.docs 只有 1 条，不能拿它当全库。
+      indexDocs: () => docs,
+      state: () => ({
+        paused: false,
+        docs: { D0000000: { itemKey: 'K1', mainPdf: 'p', title: 'T', hasPdf: true } },
+        // 上一次同步实际扫到 341 条 Zotero 条目（storage 里另有 30 个未被条目引用的 PDF）。
+        lastRunResult: { total: 341 },
+      }),
+      settings: resolveLibrarySettings({ ollamaBaseUrl: 'http://127.0.0.1:1' }, { vaultPath: vault, zoteroDataDir: '' }),
+    }
+    const snapshot = await buildSnapshot(controller)
+    assert.equal(snapshot.queue.totalDocs, 371)
+    assert.equal(snapshot.queue.mirrorDocs, 1)
+    // 镜像分母用条目数，不用 storage 的 371，否则进度永远差 30 篇。
+    assert.equal(snapshot.queue.mirrorTotal, 341)
+    assert.equal(snapshot.queue.mirrorMissing, 340)
+    assert.equal(snapshot.queue.notIndexedDocs, 371)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('Snapshot.queue：没有 PDF 的条目不算待镜像，警告不会永远消不掉', async () => {
+  const vault = tempDir('no-pdf-mirror')
+  const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+  const baseDir = join(vault, '04Embedded-vector')
+  try {
+    mkdirSync(libraryDir, { recursive: true })
+    mkdirSync(baseDir, { recursive: true })
+    const docs = Array.from({ length: 371 }, (_, index) => ({ docId: 'D' + String(index).padStart(7, '0'), pdfPath: 'p', pdfStem: 's' }))
+    const mirrored = {}
+    for (let index = 0; index < 340; index += 1) {
+      mirrored['D' + String(index).padStart(7, '0')] = { itemKey: 'K' + index, mainPdf: 'p', hasPdf: true, title: 'T' }
+    }
+    const controller = {
+      vaultPath: vault,
+      libraryDir,
+      baseDir,
+      busy: null,
+      indexDocs: () => docs,
+      state: () => ({
+        paused: false,
+        docs: mirrored,
+        lastRunResult: { total: 341, skippedNoPdf: 1 },
+      }),
+      settings: resolveLibrarySettings({ ollamaBaseUrl: 'http://127.0.0.1:1' }, { vaultPath: vault, zoteroDataDir: '' }),
+    }
+    const snapshot = await buildSnapshot(controller)
+    assert.equal(snapshot.queue.mirrorDocs, 340)
+    assert.equal(snapshot.queue.mirrorTotal, 341)
+    // 341 条 Zotero 条目 - 340 篇已镜像 - 1 篇没有 PDF = 0 待镜像
+    assert.equal(snapshot.queue.mirrorNoPdf, 1)
+    assert.equal(snapshot.queue.mirrorMissing, 0)
   } finally {
     rmSync(vault, { recursive: true, force: true })
   }
@@ -395,6 +493,19 @@ test('registerUiRoutes：注册 4 条 POST 路由，信封与动作语义正确'
     assert.equal(settingsEnvelope.ok, true)
     assert.equal(settingsEnvelope.value.ocrDpi, 200)
     assert.equal(readSettingsOverride(fixture.libraryDir).ocrDpi, 200)
+
+    // settings：MinerU Token 只进覆盖文件，响应不回显明文；空串表示清除
+    const tokenSet = await routeFor(ROUTE_SETTINGS).fetch({ json: async () => ({ patch: { mineruApiToken: 'secret-token-xyz' } }) })
+    const tokenSetEnvelope = await tokenSet.json()
+    assert.equal(tokenSetEnvelope.ok, true)
+    assert.equal(tokenSetEnvelope.value.mineruApiTokenSet, true)
+    assert.equal(Object.prototype.hasOwnProperty.call(tokenSetEnvelope.value, 'mineruApiToken'), false)
+    assert.equal(readSettingsOverride(fixture.libraryDir).mineruApiToken, 'secret-token-xyz')
+    const tokenClear = await routeFor(ROUTE_SETTINGS).fetch({ json: async () => ({ patch: { mineruApiToken: '' } }) })
+    const tokenClearEnvelope = await tokenClear.json()
+    assert.equal(tokenClearEnvelope.ok, true)
+    assert.equal(tokenClearEnvelope.value.mineruApiTokenSet, false)
+    assert.equal(Object.prototype.hasOwnProperty.call(readSettingsOverride(fixture.libraryDir), 'mineruApiToken'), false)
 
     // settings：坏 patch → bad-request，不落盘
     const badSettings = await routeFor(ROUTE_SETTINGS).fetch({ json: async () => ({ patch: 42 }) })

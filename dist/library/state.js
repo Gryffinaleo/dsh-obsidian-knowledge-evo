@@ -6,7 +6,9 @@
  *
  * 约定：
  *  - 暂停期间只累计 `pendingEvents`，一次运行真正要处理多少变更由 watch.ts 的防抖窗口汇总；
- *  - `docs` 以 Zotero 附件 key（docId）为键，记录该条目已镜像的文件、指纹与索引状态；
+ *  - `docs` 以 **主附件 key**（storage 目录名，也就是 docs.jsonl 的 docId）为键，
+ *    记录 `itemKey`、已镜像的文件、指纹与索引状态；条目换了主附件时键会变，
+ *    靠 `itemKey` 仍能找回上一条记录；
  *  - 写入必须是原子的（先写 `.tmp` 再 rename），避免进程中断留下半个 JSON。
  *
  * 纯函数（`markEvent`、`describeState`）不做 IO，便于单测。
@@ -130,6 +132,24 @@ export function updateState(libraryDir, patch) {
 }
 
 /**
+ * 用一份完整清单替换 `docs`（整表替换，会删掉清单里没有的键）。
+ *
+ * 只给"全库镜像"用：条目换主附件时键会变，增量合并不删旧键会留下永远回收
+ * 不掉的影子记录。写入仍然是原子的。
+ * @returns {object} 写入后的新状态
+ */
+export function writeDocsMap(libraryDir, docs) {
+  const current = readState(libraryDir)
+  const next = {
+    ...current,
+    docs: docs && typeof docs === 'object' && !Array.isArray(docs) ? docs : {},
+    version: STATE_VERSION,
+  }
+  writeState(libraryDir, next)
+  return next
+}
+
+/**
  * 记一次"观察到变更"：更新 `lastEventAt`；暂停期间再累计 `pendingEvents`。
  * 不修改入参，返回新对象。
  */
@@ -151,8 +171,11 @@ export function describeState(state) {
   if (s.paused) {
     const pending = Number(s.pendingEvents)
     const n = Number.isFinite(pending) && pending > 0 ? Math.floor(pending) : 0
-    return `已暂停（待处理 ${n} 次变更）`
+    return `已暂停自动同步（待处理 ${n} 次变更；正在跑的建索引不受影响，停止它请用『停止当前任务』）`
   }
-  if (s.lastRunAt) return `运行中，上次同步 ${s.lastRunAt}`
-  return '运行中，尚未同步'
+  if (s.interrupted && typeof s.interrupted === 'object') {
+    return `自动同步已开启（上次任务被停止，可续跑）`
+  }
+  if (s.lastRunAt) return `自动同步已开启，上次同步 ${s.lastRunAt}`
+  return '自动同步已开启，尚未同步'
 }

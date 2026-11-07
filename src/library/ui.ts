@@ -17,7 +17,10 @@ import { describeLock, isLockStale, readLock } from './lock.js'
 import { countOcrCachePages, ocrSummary } from './ocr-stats.js'
 import { listModels } from './pipeline.js'
 import { readProgress } from './progress.js'
-import { LIBRARY_DEFAULTS, readSettingsOverride, resolveLibrarySettings, writeSettingsOverride } from './settings.js'
+import { LIBRARY_DEFAULTS, clearSettingsOverride, readSettingsOverride, resolveLibrarySettings, writeSettingsOverride } from './settings.js'
+import { quotaView, tokenExpiryView, tokenFingerprint } from './mineru-quota.js'
+export { tokenExpiryView }
+import { resolveOcrProvider } from './pipeline.js'
 import { describeState, updateState } from './state.js'
 import { MISSING_SERVICE_HINT, createZoteroReader } from './zotero.js'
 
@@ -47,7 +50,9 @@ export const OCR_ADVANCE_WINDOW_MS = 60 * 60 * 1000
 export const ZOTERO_DIAG_TTL_MS = 60000
 const MISSING_SERVICE_SHORT = '未启用 dsh-zotero 的 library 组件（插件管理器 → dsh-zotero → 组件 library）'
 
-const ACTIONS = Object.freeze(['sync', 'index', 'pause', 'resume'])
+const ACTIONS = Object.freeze(['sync', 'index', 'pause', 'resume', 'stop', 'minerufallback', 'minerutest'])
+/** 密钥字段：不参与设置回显。 */
+const SECRET_SETTING_KEYS = Object.freeze(['mineruApiToken'])
 const EMPTY_MODELS = Object.freeze({ vision: Object.freeze([]), embedding: Object.freeze([]) })
 const SETTINGS_KEYS = Object.freeze(Object.keys(LIBRARY_DEFAULTS))
 
@@ -77,6 +82,15 @@ function isPlainObject(value) {
 function attempt(fn, fallback) {
   try {
     return fn()
+  } catch {
+    return fallback
+  }
+}
+
+/** 异步版的 attempt（例如 MinerU Token 测试）。 */
+async function attemptAsync(fn, fallback) {
+  try {
+    return await fn()
   } catch {
     return fallback
   }
@@ -123,11 +137,12 @@ export async function readRequestBody(req) {
   return {}
 }
 
-/** 设置视图：严格按契约字段输出（去掉 *Source 等内部字段），缺项回落到默认值。 */
+/** 设置视图：严格按契约字段输出（去掉 *Source 与密钥等内部字段），缺项回落到默认值。 */
 export function settingsView(settings) {
   const source = isPlainObject(settings) ? settings : {}
   const out = {}
   for (const key of SETTINGS_KEYS) {
+    if (SECRET_SETTING_KEYS.includes(key)) continue
     const value = source[key]
     if (value === undefined || value === null || value === '') {
       out[key] = LIBRARY_DEFAULTS[key]
@@ -135,6 +150,14 @@ export function settingsView(settings) {
       out[key] = value
     }
   }
+  // MinerU Token 永不明文回显：只告诉界面"是否已配置"和可解析的到期时间。
+  const token = String(source.mineruApiToken || '').trim()
+  const expiry = tokenExpiryView(token, source.mineruTokenSetAt)
+  out.mineruApiTokenSet = Boolean(token)
+  out.mineruTokenSetAt = typeof source.mineruTokenSetAt === 'string' ? source.mineruTokenSetAt : ''
+  out.mineruTokenExpiresAt = expiry.at
+  out.mineruTokenExpiresEstimated = expiry.estimated
+  out.mineruTokenFingerprint = tokenFingerprint(token)
   return out
 }
 
@@ -437,7 +460,8 @@ export function progressSnapshot(controller, libraryDir, now = Date.now()) {
   if (!isPlainObject(raw)) return null
   const updated = Date.parse(String(raw.updatedAt ?? ''))
   const fresh = Number.isFinite(updated) && now - updated <= PROGRESS_STALE_MS
-  let state = raw.state === 'running' ? 'running' : 'idle'
+  const rawState = String(raw.state ?? '')
+  let state = ['running', 'stopped', 'paused', 'waiting-user'].includes(rawState) ? rawState : 'idle'
   if (state === 'running' && !fresh && controller?.busy !== 'index') state = 'stale'
   const pages = isPlainObject(raw.pages) ? raw.pages : {}
   const chunks = isPlainObject(raw.chunks) ? raw.chunks : {}
@@ -449,6 +473,9 @@ export function progressSnapshot(controller, libraryDir, now = Date.now()) {
     title: raw.title ? String(raw.title) : '',
     docIndex: toCount(raw.docIndex),
     docTotal: toCount(raw.docTotal),
+    // 真实待办队列里的位置（跳过的不占号）；docIndex/docTotal 是本轮扫描位置。
+    queueIndex: toCount(raw.queueIndex),
+    queueTotal: toCount(raw.queueTotal),
     phase: raw.phase ? String(raw.phase) : '',
     pages: {
       total: toCount(pages.total),
@@ -464,9 +491,124 @@ export function progressSnapshot(controller, libraryDir, now = Date.now()) {
       ? { no: toCount(lastPage.no), ocr: lastPage.ocr === true, cached: lastPage.cached === true, seconds: Number(lastPage.seconds) || 0 }
       : null,
     lastOcrSeconds: Number(raw.lastOcrSeconds) || 0,
+    ocrSecondsSum: Number(raw.ocrSecondsSum) || 0,
+    ocrCount: Number(raw.ocrCount) || 0,
     startedAt: raw.startedAt ?? null,
     updatedAt: raw.updatedAt ?? null,
     message: raw.message ? String(raw.message) : '',
+  }
+}
+
+/** 队列发现的缓存时长：`indexDocs()` 要 stat/readdir，面板每 3 秒轮询不能每次真扫。 */
+export const QUEUE_TTL_MS = 15000
+let queueCache = { at: 0, key: '', total: 0 }
+
+/** 清空队列发现缓存（测试用；真实环境下一轮自然过期）。 */
+export function resetQueueCache() {
+  queueCache = { at: 0, key: '', total: 0 }
+}
+
+/** 缓存版"全库文献数"：优先 controller.indexDocs()，失败退回已索引数。 */
+function discoveredDocCount(controller, fallback) {
+  const key = String(controller?.baseDir || controller?.libraryDir || '') + '|' + String(controller?.vaultPath || '')
+  const now = Date.now()
+  if (queueCache.key === key && now - queueCache.at < QUEUE_TTL_MS) return queueCache.total
+  let total = fallback
+  try {
+    if (typeof controller?.indexDocs === 'function') {
+      const found = controller.indexDocs()
+      if (Array.isArray(found)) total = found.length
+    }
+  } catch {
+    total = fallback
+  }
+  queueCache = { at: now, key, total }
+  return total
+}
+
+/**
+ * 队列口径：回答"全库多少篇、已索引多少、还剩多少待处理、多少篇还没镜像"。
+ *
+ * 之前面板只显示"本轮第 i/N 篇"，N 是本轮选中的文献数（含大量会秒跳过的），
+ * 不是待办数；这里把"待办"独立算出来，且不改变既有 `index` / `ocr` 字段。
+ *
+ * - `remainingDocs = notIndexedDocs + pendingOcrDocs`：两者互斥（有指纹才会进入
+ *   docs.jsonl，needsOcr>0 的条目一定有指纹）。
+ * - `mirrorMissing`：还没有笔记的文献数——02Literature 为空时这是首要诊断指标。
+ * @returns {{totalDocs:number, indexedDocs:number, notIndexedDocs:number, pendingOcrDocs:number, pendingOcrPages:number, remainingDocs:number, mirrorDocs:number, mirrorMissing:number}}
+ */
+export function queueSummary(controller, docs, stats) {
+  const list = Array.isArray(docs) ? docs : []
+  const indexedDocs = list.filter(doc => doc && doc.fingerprint).length
+  const totalDocs = Math.max(discoveredDocCount(controller, indexedDocs), indexedDocs)
+  const pendingOcrDocs = toCount(stats?.pendingDocs)
+  const notIndexedDocs = Math.max(0, totalDocs - indexedDocs)
+  const stateDocs = attempt(() => controller?.state?.()?.docs, {}) ?? {}
+  const mirrorDocs = Object.values(stateDocs).filter(record => record && (record.mainPdf || record.hasPdf !== false)).length
+  return {
+    totalDocs,
+    indexedDocs,
+    notIndexedDocs,
+    pendingOcrDocs,
+    pendingOcrPages: toCount(stats?.pendingPages),
+    remainingDocs: notIndexedDocs + pendingOcrDocs,
+    mirrorDocs,
+    mirrorMissing: Math.max(0, totalDocs - mirrorDocs),
+  }
+}
+
+/**
+ * MinerU 视图：后端、Token 状态、今日额度、待确认决策。
+ * Token 明文绝不返回；只给"已配置"、指纹与可解析的到期时间。
+ */
+export function mineruView(controller, settings, state) {
+  if (typeof controller?.mineruStatus === 'function') {
+    try {
+      return controller.mineruStatus()
+    } catch {
+      // 退回到下面的本地计算
+    }
+  }
+  const safeSettings = isPlainObject(settings) ? settings : {}
+  const token = String(safeSettings.mineruApiToken || '').trim()
+  const provider = attempt(() => resolveOcrProvider(safeSettings, null), token ? 'mineru' : 'ollama')
+  const quota = quotaView(controller?.libraryDir, safeSettings.mineruDailyPageLimit)
+  const pending = state && isPlainObject(state.pendingDecision) ? state.pendingDecision : null
+  const expiry = tokenExpiryView(token, safeSettings.mineruTokenSetAt)
+  return {
+    provider,
+    enabled: provider === 'mineru',
+    tokenSet: Boolean(token),
+    tokenFingerprint: tokenFingerprint(token),
+    tokenSetAt: safeSettings.mineruTokenSetAt ? String(safeSettings.mineruTokenSetAt) : '',
+    tokenExpiresAt: expiry.at,
+    tokenExpiresEstimated: expiry.estimated,
+    day: quota.day,
+    pagesToday: quota.pages,
+    filesToday: quota.files,
+    dailyPageLimit: quota.limit,
+    remainingPages: quota.remaining,
+    exhausted: quota.exhausted,
+    resetAt: quota.resetAt,
+    waiting: Boolean(pending),
+    lastError: pending ? String(pending.message || '') : '',
+  }
+}
+
+/** 把持久化的 pendingDecision 收敛成气泡可用的字段（不含任何密钥）。 */
+export function promptView(pending) {
+  if (!isPlainObject(pending)) return null
+  return {
+    kind: pending.kind === 'token' ? 'token' : 'quota',
+    message: String(pending.message || 'MinerU 需要确认后才能继续'),
+    docId: pending.docId ? String(pending.docId) : '',
+    title: pending.title ? String(pending.title) : '',
+    pagesNeeded: toCount(pending.pagesNeeded),
+    pagesRemaining: toCount(pending.pagesRemaining),
+    dailyLimit: toCount(pending.dailyLimit),
+    day: pending.day ? String(pending.day) : '',
+    rawCode: pending.rawCode === undefined || pending.rawCode === null ? null : String(pending.rawCode),
+    at: pending.at ? String(pending.at) : null,
   }
 }
 
@@ -487,6 +629,24 @@ export async function buildSnapshot(controller, options = {}) {
 
   const { index, docs } = indexView(controller)
   const stats = ocrSummary(libraryDir, docs)
+  const queue = queueSummary(controller, docs, stats)
+  // 镜像分母：优先用上一次同步实际扫到的 Zotero 条目数。storage 里可能多出
+  // 没被 Zotero 条目引用的 PDF（371 个目录 vs 341 条条目），拿 371 当镜像分母
+  // 会让「已镜像」永远差几十篇、进度条永远不满。
+  const runTotal = toCount(state?.lastRunResult?.total)
+  const mirrorTotal = Math.max(queue.mirrorDocs, runTotal)
+  // Zotero 里确实存在"没有可用 PDF"的条目：它们永远不会被镜像，不能算进
+  // "待镜像"，否则警告永远消不掉、开始按钮也会一直选同步而不肯建索引。
+  const skippedNoPdf = toCount(state?.lastRunResult?.skippedNoPdf)
+  const mirrorNoPdf = Math.min(skippedNoPdf, Math.max(0, mirrorTotal - queue.mirrorDocs))
+  const queueView = {
+    ...queue,
+    mirrorTotal,
+    mirrorNoPdf,
+    mirrorMissing: runTotal > 0
+      ? Math.max(0, mirrorTotal - queue.mirrorDocs - mirrorNoPdf)
+      : queue.mirrorMissing,
+  }
   const metrics = readMetrics(libraryDir)
   const ocrSpeed = estimateOcrSpeed(metrics, stats.pendingPages)
   const ocrProgress = analyzeOcrProgress(metrics, Date.now())
@@ -496,11 +656,23 @@ export async function buildSnapshot(controller, options = {}) {
   // 退回趋势判断，行为与 2.0.0 兼容。
   const running = busy === 'index'
     || (progress !== null ? progress.state === 'running' : ocrProgress.running)
-  // 速率没攒够采样点时，用最近一次真实 OCR 的耗时兜底，ETA 立刻可读。
+  // 速率优先级：趋势中位数（跨运行、最稳）> 本次运行平均（单页异常不会放大）>
+  // 最近一页耗时（只够给个上限感觉，必须标成"最近一页"，否则 238 秒/页会被当成均值）。
   const lastPageSeconds = Number(progress?.lastOcrSeconds) > 0
     ? Number(progress.lastOcrSeconds)
     : Number(progress?.lastPage?.seconds)
-  const secPerPage = ocrSpeed.secPerPage ?? (lastPageSeconds > 0 ? Math.round(lastPageSeconds * 10) / 10 : null)
+  const runAvgSeconds = Number(progress?.ocrCount) > 0 && Number(progress?.ocrSecondsSum) > 0
+    ? Number(progress.ocrSecondsSum) / Number(progress.ocrCount)
+    : null
+  const measuredSeconds = ocrSpeed.secPerPage
+  const secPerPage = measuredSeconds
+    ?? (runAvgSeconds !== null ? Math.round(runAvgSeconds * 10) / 10 : null)
+    ?? (lastPageSeconds > 0 ? Math.round(lastPageSeconds * 10) / 10 : null)
+  const rateSource = measuredSeconds !== null
+    ? 'measured'
+    : runAvgSeconds !== null
+      ? 'run-average'
+      : lastPageSeconds > 0 ? 'last-page' : null
   const etaHours = ocrSpeed.etaHours ?? (secPerPage !== null
     ? Math.round((stats.pendingPages * secPerPage / 3600) * 10) / 10
     : null)
@@ -527,14 +699,24 @@ export async function buildSnapshot(controller, options = {}) {
       pendingEvents: toCount(state.pendingEvents),
       lastEventAt: state.lastEventAt ?? null,
       lastSyncAt: state.lastRunAt ?? null,
+      // 被「停止当前任务」打断的运行：恢复时可据此自动续跑。
+      interrupted: isPlainObject(state.interrupted) ? state.interrupted : null,
     },
     busy,
     // 动作结果：act 启动时写 lastAction，后台任务结束时写 lastActionResult。
     lastAction: isPlainObject(state.lastAction) ? state.lastAction : null,
     lastActionResult: isPlainObject(state.lastActionResult) ? state.lastActionResult : null,
     index,
+    // 队列口径：全库/已索引/待处理/待 OCR/未镜像，回答"还有多少篇要做"。
+    queue: {
+      ...queueView,
+      etaHours,
+    },
     // 当前/上次进度：面板用它回答"正在扫哪一篇、第几页"。
     progress,
+    // MinerU 后端/Token/今日额度；prompt 非空时面板弹确认气泡。
+    mineru: mineruView(controller, safeSettings, state),
+    prompt: promptView(state.pendingDecision),
     ocr: {
       pendingPages: stats.pendingPages,
       donePages: stats.donePages,
@@ -542,6 +724,9 @@ export async function buildSnapshot(controller, options = {}) {
       failedPages: stats.failedPages,
       givenUpPages: stats.givenUpPages,
       secPerPage,
+      // 这个速率从哪来：measured（跨运行中位数）/ run-average（本次平均）/
+      // last-page（最近一页，仅供参考）。界面据此标注，避免把异常慢页当均值。
+      rateSource,
       etaHours,
       running,
       lastAdvanceAt: ocrProgress.lastAdvanceAt,
@@ -563,8 +748,11 @@ function summarizeResult(kind, result) {
       mirrored: toCount(value.mirrored ?? value.synced),
       unchanged: toCount(value.unchanged),
       skipped: toCount(value.skipped),
+      skippedNoPdf: toCount(value.skippedNoPdf),
       failed: toCount(value.failed),
       trashed: toCount(value.trashed),
+      backfilled: toCount(value.backfilled?.updated ?? value.backfilled),
+      stopped: value.stopped === true,
       seconds: toCount(value.seconds),
     }
   }
@@ -574,6 +762,9 @@ function summarizeResult(kind, result) {
     failed: toCount(value.failed),
     chunks: toCount(value.chunks),
     pages: toCount(value.pages),
+    queueTotal: toCount(value.queueTotal),
+    queueProcessed: toCount(value.queueProcessed),
+    stopped: value.stopped === true,
     seconds: toCount(value.seconds),
   }
 }
@@ -622,8 +813,25 @@ function startTask(controller, kind) {
 async function handleAct(controller, req) {
   const body = await readRequestBody(req)
   const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : ''
-  if (!ACTIONS.includes(action)) return failEnvelope('bad-request', 'action 必须是 sync|index|pause|resume')
+  if (!ACTIONS.includes(action)) return failEnvelope('bad-request', 'action 必须是 sync|index|pause|resume|stop|mineruFallback|mineruTest')
   const busy = typeof controller?.busy === 'string' ? controller.busy : null
+  if (action === 'minerutest') {
+    const result = await attemptAsync(() => controller.testMineruToken(), null)
+    if (!result) return failEnvelope('internal', '控制器缺少 MinerU 测试能力')
+    return okEnvelope({ message: String(result.message || ''), ok: result.ok === true })
+  }
+  if (action === 'minerufallback') {
+    if (busy) return okEnvelope({ message: '当前有任务在跑，请稍后再确认 MinerU 气泡' })
+    const useLocalOcr = body.useLocalOcr === true
+    const result = attempt(() => controller.respondToMineruDecision(useLocalOcr), null)
+    if (!result) return failEnvelope('internal', '控制器缺少 MinerU 决策能力')
+    if (result.ok === false) return failEnvelope('bad-request', result.error || '没有待确认的 MinerU 决策')
+    if (result.action === 'continue') {
+      if (!startTask(controller, 'index')) return failEnvelope('internal', '控制器缺少 index 能力')
+      return okEnvelope({ message: result.message })
+    }
+    return okEnvelope({ message: result.message })
+  }
   if (action === 'sync' || action === 'index') {
     if (busy) return okEnvelope({ message: '当前有任务在跑：' + busy })
     if (action === 'index') {
@@ -641,17 +849,33 @@ async function handleAct(controller, req) {
     if (!next) return failEnvelope('internal', '暂停失败：控制器未提供 pause()')
     return okEnvelope({ message: describeState(next) })
   }
+  if (action === 'stop') {
+    const result = attempt(() => controller.stop(), null)
+    if (!result) return failEnvelope('internal', '停止失败：控制器未提供 stop()')
+    if (result.stopped === false) return okEnvelope({ message: '当前没有任务在跑' })
+    return okEnvelope({ message: '正在停止当前任务（' + String(result.busy ?? '') + '）：当前页/当前批完成后结束，已完成进度已缓存。' })
+  }
   if (action === 'resume') {
     const before = attempt(() => controller.state(), {})
-    const pending = toCount(isPlainObject(before) ? before.pendingEvents : 0)
+    const safeBefore = isPlainObject(before) ? before : {}
+    const pending = toCount(safeBefore.pendingEvents)
+    const interrupted = isPlainObject(safeBefore.interrupted) ? safeBefore.interrupted : null
     const next = attempt(() => controller.resume(), null)
     if (!next) return failEnvelope('internal', '恢复失败：控制器未提供 resume()')
-    if (pending === 0) return okEnvelope({ message: '已恢复' })
-    if (busy) return okEnvelope({ message: '已恢复；当前有任务在跑，积压 ' + pending + ' 次变更待处理' })
-    if (startTask(controller, 'sync')) return okEnvelope({ message: '已恢复，正在补跑同步（积压 ' + pending + ' 次变更）' })
-    return okEnvelope({ message: '已恢复，积压 ' + pending + ' 次变更待处理' })
+    if (pending > 0) {
+      if (busy) return okEnvelope({ message: '已恢复自动同步；当前有任务在跑，积压 ' + pending + ' 次变更待处理' })
+      if (startTask(controller, 'sync')) return okEnvelope({ message: '已恢复自动同步，正在补跑同步（积压 ' + pending + ' 次变更）' })
+    }
+    // 你确认的行为：暂停/停止前正在建索引，恢复时自动续跑（从页缓存继续）。
+    if (interrupted?.action === 'index') {
+      if (busy) return okEnvelope({ message: '已恢复自动同步；当前有任务在跑，稍后点『开始/继续任务』' })
+      if (startTask(controller, 'index')) {
+        return okEnvelope({ message: '已恢复自动同步，正在续跑被打断的建索引（已完成页有缓存）' })
+      }
+    }
+    return okEnvelope({ message: pending > 0 ? '已恢复自动同步，积压 ' + pending + ' 次变更待处理' : '已恢复自动同步' })
   }
-  return failEnvelope('bad-request', 'action 必须是 sync|index|pause|resume')
+  return failEnvelope('bad-request', 'action 必须是 sync|index|pause|resume|stop|mineruFallback|mineruTest')
 }
 
 /** 读完控制器当前设置（真实 controller 的 settings 是动态读盘，保存后立即是新值）。 */
@@ -664,8 +888,30 @@ function currentSettingsOf(controller) {
 async function handleSettings(controller, req) {
   const body = await readRequestBody(req)
   if (!isPlainObject(body.patch)) return failEnvelope('bad-request', 'patch 必须是对象')
+  const patch = { ...body.patch }
+  // 保存时间由服务端写，客户端改不了（伪造它只会让"90 天估算"失真）。
+  delete patch.mineruTokenSetAt
+  let clearToken = false
+  if (Object.prototype.hasOwnProperty.call(patch, 'mineruApiToken')) {
+    const raw = patch.mineruApiToken
+    delete patch.mineruApiToken
+    if (typeof raw === 'string') {
+      const token = raw.trim()
+      if (token.length > 4096) return failEnvelope('bad-request', 'MinerU Token 过长')
+      if (token) {
+        patch.mineruApiToken = token
+        // 官方 Token 有效期 90 天，保存时刻是唯一可用的估算起点。
+        patch.mineruTokenSetAt = new Date().toISOString()
+      } else {
+        clearToken = true
+      }
+    } else if (raw !== undefined && raw !== null) {
+      return failEnvelope('bad-request', 'mineruApiToken 必须是字符串')
+    }
+  }
   try {
-    writeSettingsOverride(controller?.libraryDir, body.patch)
+    writeSettingsOverride(controller?.libraryDir, patch)
+    if (clearToken) clearSettingsOverride(controller?.libraryDir, ['mineruApiToken', 'mineruTokenSetAt'])
   } catch (error) {
     return failEnvelope('io', '设置保存失败：' + errorText(error))
   }
@@ -706,7 +952,7 @@ function writeUiReadyMarker(controller) {
       at: new Date().toISOString(),
       routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
       pid: process.pid,
-      build: '2.0.1-ui',
+      build: '2.2.3-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由
