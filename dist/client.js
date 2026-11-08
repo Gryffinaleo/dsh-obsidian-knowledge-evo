@@ -1288,13 +1288,6 @@
             ),
             summaryText
               ? h('div', { className: failed ? 'oke-result-error' : 'oke-result-text' }, summaryText)
-              : null,
-            failed && action
-              ? h('div', { className: 'oke-actions' },
-                h(Btn, {
-                  label: t('result.retry'),
-                  onClick: function () { if (typeof props.onRetry === 'function') props.onRetry(action) }
-                }))
               : null
           )
         }

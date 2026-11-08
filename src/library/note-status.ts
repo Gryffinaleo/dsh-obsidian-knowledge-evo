@@ -61,7 +61,7 @@ export function renderIndexStatus(record, extra = {}) {
   if (suppTotal > 0) push('补充材料', count(extra.suppDone) + '/' + suppTotal + ' 已入库')
   // 尾部放回链：从笔记直接跳回检索入口，省得读者记命令。
   rows.push('')
-  rows.push('> 检索：`lit_search` 或 `/lit search <关键词>`；图片与视频不入向量索引。')
+  rows.push('> 检索：`/obsidian search <关键词>` 或让模型调用 `lit_search`；图片与视频不入向量索引。')
   return rows.join('\n')
 }
 

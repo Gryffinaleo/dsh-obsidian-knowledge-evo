@@ -36,7 +36,9 @@ export const LIBRARY_DEFAULTS = Object.freeze({
   chunkChars: 900,
   embedBatch: 8,
   debounceMs: 5000,
-  autoSyncOnStart: true,
+  // 启动时不自动补跑同步/索引：DSH 打开就自动开任务会让人措手不及，
+  // 也可能在用户没打算用文献库时占用 MinerU 额度。需要时点「开始/继续任务」。
+  autoSyncOnStart: false,
   // ── OCR 后端 ────────────────────────────────────────────────────────────
   // auto：配了 MinerU Token 走 MinerU，否则走本地 Ollama；也可显式指定。
   ocrProvider: 'auto',
@@ -429,7 +431,7 @@ export const Config = settingsConfig(
     chunkChars: editable('number', '分块目标字符数，300～4000，默认 900。改动后需要重建索引。'),
     embedBatch: editable('number', '嵌入请求的批量大小，默认 8。机器快、显存够可以调大。'),
     debounceMs: editable('number', 'Zotero 库文件变动后的防抖毫秒数，默认 5000。拖一次新文献通常只算一次变更。'),
-    autoSyncOnStart: editable('boolean', '插件加载时补跑一次增量同步（之后完全由 Zotero 文件事件触发，不设定时器）。'),
+    autoSyncOnStart: editable('boolean', '启动 DSH 时自动补跑一次增量同步（默认关）。关闭时只在 Zotero 文件事件触发或点「开始/继续任务」时才跑，避免一打开就自动开任务。'),
     ocrProvider: editable('string', 'OCR 后端：auto（有 MinerU Token 用 MinerU，否则 Ollama）/ ollama / mineru。MinerU Token 在插件界面的「Obsidian 文献库参数」里填写，不写进这里。'),
     mineruBaseUrl: editable('string', 'MinerU 在线 API 地址，默认 https://mineru.net。纯在线调用，本插件不包含任何离线 MinerU 实现。'),
     mineruModel: editable('string', 'MinerU 模型：vlm（推荐，公式表格更准）或 pipeline。'),

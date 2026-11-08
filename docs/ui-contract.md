@@ -36,7 +36,7 @@ ctx.inject(['connection'], c => {
 | `/api/obsidian-knowledge-evo/models` | `{}` | `{ vision: string[]; embedding: string[] }` |
 
 `act` 的语义：
-- `sync`：跑一次增量镜像同步（同 `/lit sync`），立即返回"已开始"或"当前有任务在跑"，**不阻塞请求**。
+- `sync`：跑一次增量镜像同步（同 `/obsidian sync`），立即返回"已开始"或"当前有任务在跑"，**不阻塞请求**。
 - `index`：跑一次增量建库（含补 OCR 与补充材料），同样立即返回。进度 `state` 为 `stopped` 时，同一个 `index` 动作就是"继续建索引"。
 - `pause` / `resume`：**只作用于自动同步**——暂停时 watcher 不再触发同步；恢复时若 `state.interrupted.action === 'index'` 会自动续跑被打断的建索引。正在跑的 OCR/向量化**不会**被暂停中断。
 - `stop`：停止当前正在跑的任务。宿主写 `<libraryDir>/stop.flag`，python 逐页/逐批检查后停在边界；已完成的页缓存保留。没有任务在跑时返回"当前没有任务在跑"。

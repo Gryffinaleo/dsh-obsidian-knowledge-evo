@@ -1,6 +1,6 @@
 /**
  * 文献子系统的运行时控制器：把索引、镜像、检索、暂停/恢复串成一个对象，
- * 再把它暴露成 `lit_*` 工具与 `/lit` 命令。
+ * 再把它暴露成 `lit_*` 工具与 `/obsidian` 命令。
  *
  * 三条硬规则在这里落地：
  *  1. **事件驱动**：只有 Zotero 数据目录出现变动才同步（`watch.ts`），没有任何周期定时器；
@@ -793,7 +793,7 @@ export function describeProgress(progress, busy = null) {
   return prefix + '：' + head + queue + page + (phase ? '，' + phase : '')
 }
 
-/** 组装给人看的摘要文本（工具输出与 `/lit` 共用）。 */
+/** 组装给人看的摘要文本（工具输出与 `/obsidian` 共用）。 */
 export function formatStatus(controller) {
   const current = controller.state()
   const docs = readDocs(controller.baseDir)
@@ -872,7 +872,7 @@ function makeTool(definition) {
   }
 }
 
-/** 注册 `lit_*` 工具与 `/lit` 命令，返回统一清理函数。 */
+/** 注册 `lit_*` 工具与 `/obsidian` 命令，返回统一清理函数。 */
 export function registerLibrary(controller, ctx) {
   const disposers = []
   const tools = ctx?.tools
@@ -1062,21 +1062,22 @@ export function registerLibrary(controller, ctx) {
   if (commands && typeof commands.register === 'function') {
     try {
       push(commands.register({
-        name: 'lit',
-        description: '文献库：/lit status|sync|index|search <词>|models|doctor|pause|resume|stop',
-        input: { hint: 'status | sync | index | search <关键词> | models | doctor | pause | resume | stop' },
+        name: 'obsidian',
+        description: 'Obsidian 文献库：/obsidian status|sync|index|search <词>|models|doctor|pause|resume|stop；直接输入问题也会做本地检索',
+        input: { hint: 'status | sync | index | search <关键词> | models | doctor | pause | resume | stop（或直接输入问题）' },
         async handler(invocation) {
           try {
             if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消' }
-            const [sub, ...rest] = String(invocation?.rawInput ?? '').trim().split(/\s+/)
-            return await runSubcommand(controller, String(sub ?? '').toLowerCase(), rest.join(' '))
+            const raw = String(invocation?.rawInput ?? '').trim()
+            const [sub, ...rest] = raw.split(/\s+/)
+            return await runSubcommand(controller, String(sub ?? '').toLowerCase(), rest.join(' '), raw)
           } catch (error) {
             return { kind: 'error', text: String(error?.message || error) }
           }
         },
       }))
     } catch (error) {
-      if (typeof console?.warn === 'function') console.warn('[library] /lit 命令注册失败：' + String(error?.message || error))
+      if (typeof console?.warn === 'function') console.warn('[library] /obsidian 命令注册失败：' + String(error?.message || error))
     }
   }
 
@@ -1099,8 +1100,13 @@ function safeGet(ctx, name) {
   }
 }
 
-async function runSubcommand(controller, sub, arg) {
+async function runSubcommand(controller, sub, arg, raw = '') {
   const ok = message => ({ kind: 'success', text: message })
+  const doSearch = async query => {
+    const result = await controller.runSearch({ query, top: 8 })
+    if (!result?.ok) return { kind: 'error', text: '检索失败：' + (result?.error || '') }
+    return ok(result.hits.map(hit => hit.citation + '\n' + String(hit.text).replace(/\s+/g, ' ').slice(0, 200)).join('\n\n') || '没有命中')
+  }
   switch (sub) {
     case '':
     case 'status':
@@ -1150,13 +1156,14 @@ async function runSubcommand(controller, sub, arg) {
       return ok(result?.ok === false && result.error ? '索引失败：' + result.error : '索引：处理 ' + result.processed + ' 篇，失败 ' + result.failed + ' 篇，新增 ' + result.chunks + ' 块')
     }
     case 'search': {
-      if (!arg.trim()) return { kind: 'error', text: '用法：/lit search <关键词>' }
-      const result = await controller.runSearch({ query: arg, top: 8 })
-      if (!result?.ok) return { kind: 'error', text: '检索失败：' + (result?.error || '') }
-      return ok(result.hits.map(hit => hit.citation + '\n' + String(hit.text).replace(/\s+/g, ' ').slice(0, 200)).join('\n\n') || '没有命中')
+      if (!arg.trim()) return { kind: 'error', text: '用法：/obsidian search <关键词>' }
+      return doSearch(arg)
     }
     default:
-      return { kind: 'error', text: '未知子命令：' + sub + '（可用 status/sync/index/search/models/doctor/pause/resume/stop）' }
+      // 没写子命令、直接输入问题：当作本地检索。这样 `/obsidian 我库里哪篇讲了…`
+      // 和 `/obsidian search …` 都能用，不需要记两套命令。
+      if (raw) return doSearch(raw)
+      return { kind: 'error', text: '用法：/obsidian status|sync|index|search <关键词>|models|doctor|pause|resume|stop' }
   }
 }
 

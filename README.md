@@ -5,7 +5,7 @@
 **DeepSeek Harness 插件：把 Zotero 文献库和项目日志，编译成一座会自我进化的 Obsidian 知识库。本地向量检索、本地 OCR、本地嵌入，零云端依赖。**
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.2.3-0e7490.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.2.4-0e7490.svg?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-DeepSeek%20Harness%20Desktop-4c1d95.svg?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
 [![Tests](https://img.shields.io/badge/tests-279%20passing-16a34a.svg?style=flat-square)](tests)
 
@@ -28,7 +28,7 @@
 - **MinerU 在线加速（可选）** — 填 MinerU Token 即可把缺文本页交给云端精准解析（vlm/pipeline），**纯在线调用，不含任何离线 MinerU**；每日 2000 页额度本地记账，额度不足先弹气泡问"是否改用本地 Ollama 继续"，选否就停任务并暂停同步。文件会上传 MinerU，涉密材料请继续用本地 Ollama。
 - **页码级引用** — 分块**永不跨页**，检索结果直接给 `[[笔记]] · p.12 · [@citekey]`，不会把你引到"大概某处"。
 - **增量且可续跑** — PDF 按 `size+mtime` 短路、OCR 按页缓存、向量按块 id 原地覆盖。中断十次也不必从头再来。
-- **进度看得见** — 面板（「Obsidian 文献库」）与 `/lit status` 会显示"全库多少篇、已索引多少、还剩多少待处理"、"正在扫哪一篇、第几页、本篇 OCR 几/几"；逐页日志写在 `.dsh/runtime/library/logs/ocr-*.log`；卡住有停滞看门狗。
+- **进度看得见** — 面板（「Obsidian 文献库」）与 `/obsidian status` 会显示"全库多少篇、已索引多少、还剩多少待处理"、"正在扫哪一篇、第几页、本篇 OCR 几/几"；逐页日志写在 `.dsh/runtime/library/logs/ocr-*.log`；卡住有停滞看门狗。
 - **镜像逐条可见** — 同步成功一条就写一条笔记（元数据 + `<!-- ls:status -->` 索引状态块），不必等整库向量化完成；建索引结束后只更新状态块，用户正文不动。
 - **事件驱动，无定时器** — 监听 Zotero 的 `zotero.sqlite-wal` 与 `storage/`，5 秒防抖；「暂停自动同步」只停这条自动链路，「停止当前任务」才会中断正在跑的 OCR/向量化（逐页/逐批停在边界，缓存保留可续跑）。
 - **补充材料也入库** — 条目里的 txt/md/csv/html/docx/pptx/xlsx 补充材料会单独分块嵌入，检索时标注「补充材料 NN」并仍指向父笔记；视频与 Zotero 内部缓存跳过。
@@ -50,7 +50,7 @@ E:\Obsidian-Database\.dsh\plugins\dsh-obsidian-knowledge-evo
 plugin_manager  action: install_bundle  target: <上面这个绝对路径>
 ```
 
-装完重启 `dsh web`：侧栏出现「Obsidian 文献库」页，设置页出现 15 个配置项，同时注册 9 个 `lit_*` 工具和 `/lit` 命令。
+装完重启 `dsh web`：侧栏出现「Obsidian 文献库」页，设置页出现 15 个配置项，同时注册 9 个 `lit_*` 工具和 `/obsidian` 命令。
 
 **前置条件**
 
@@ -65,14 +65,14 @@ plugin_manager  action: install_bundle  target: <上面这个绝对路径>
 ## 用法
 
 ```
-/lit status              自动同步状态、队列口径、索引规模、待 OCR 页数
-/lit sync                按 Zotero 现状刷新镜像并补索引
-/lit index               增量建索引
-/lit search XR 眼动      本地检索
-/lit models              列出本机可选的 OCR / 嵌入模型
-/lit doctor              自检 python、Ollama、索引、目录
-/lit pause · /lit resume 暂停 / 恢复自动同步（不中断正在跑的 OCR）
-/lit stop                停止当前任务（逐页/逐批停在边界，可续跑）
+/obsidian status              自动同步状态、队列口径、索引规模、待 OCR 页数
+/obsidian sync                按 Zotero 现状刷新镜像并补索引
+/obsidian index               增量建索引
+/obsidian search XR 眼动      本地检索
+/obsidian models              列出本机可选的 OCR / 嵌入模型
+/obsidian doctor              自检 python、Ollama、索引、目录
+/obsidian pause · /obsidian resume 暂停 / 恢复自动同步（不中断正在跑的 OCR）
+/obsidian stop                停止当前任务（逐页/逐批停在边界，可续跑）
 ```
 
 也可以直接让模型调用：`lit_search`、`lit_index`、`lit_sync`、`lit_pause`、`lit_resume`、`lit_models`、`lit_doctor`、`lit_status`。
@@ -97,7 +97,7 @@ plugin_manager  action: install_bundle  target: <上面这个绝对路径>
 | 嵌入 | `py/embed.py` | `vectors.f32`（float32，L2 归一化，可原地覆盖） |
 | 检索 | `py/search.py` | 余弦 + 字面命中加成，输出引文行 |
 
-OCR 队列按"待补页数"升序处理（小文献先完成，大书排后面）。单页失败写入 `*.fail.json` 并计入 `needsOcr`，下一轮重试；同一页连续 3 次失败才放弃，并在面板与 `/lit status` 里单独计数。提取器语义有版本号，旧版页面缓存会被自动重建，不会把"已经 OCR 完的书"永远当成待办。
+OCR 队列按"待补页数"升序处理（小文献先完成，大书排后面）。单页失败写入 `*.fail.json` 并计入 `needsOcr`，下一轮重试；同一页连续 3 次失败才放弃，并在面板与 `/obsidian status` 里单独计数。提取器语义有版本号，旧版页面缓存会被自动重建，不会把"已经 OCR 完的书"永远当成待办。
 
 ```
 04Embedded-vector/
@@ -127,7 +127,7 @@ node scripts/build-index.mjs --ocr-pending --force     # 只补缺文本层的�
 
 `ocrModel` · `embedModel` · `ollamaBaseUrl` · `pythonExe` · `layoutModelPath` · `zoteroDataDir` · `vaultPath` · `ocrDpi` · `ocrEnabled` · `ocrTimeoutMs` · `chunkChars` · `embedBatch` · `debounceMs` · `autoSyncOnStart` · `ocrProvider` · `mineruApiToken` · `mineruBaseUrl` · `mineruModel` · `mineruLanguage` · `mineruScope` · `mineruMaxPagesPerRequest` · `mineruDailyPageLimit` · `mineruPollIntervalMs` · `mineruRequestTimeoutMs` · `mineruDecisionTimeoutMs`
 
-留空即自动发现。`/lit models` 会列出本机可填的模型名。
+留空即自动发现。`/obsidian models` 会列出本机可填的模型名。
 
 ## 数据边界
 
