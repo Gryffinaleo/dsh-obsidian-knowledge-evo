@@ -442,9 +442,67 @@ export const MINERU_CACHE_DIR = 'mineru-cache'
 export const BLANK_INK_RATIO = 0.01
 
 /**
- * 测量指定页的墨迹占比（0..1）。失败时返回空 Map（按“不是空白页”处理，
- * 宁可多问一次用户，也不要把有内容的页静默当成空白）。
+ * 本地 OCR 兜底前，把"已有页文本"整理成一份临时 JSONL：
+ *  - 优先读 pages/<doc>.jsonl（可能因上次中断只写了一部分）；
+ *  - 再合并 mineru-cache/<sha1>/*.content_list.json 里的页文本（按缓存文件名前缀
+ *    的页段起点还原真实页码）。
+ * 这样从 MinerU 失败切本地 OCR 时只补真正缺的页，不会把整本扫描书重 OCR。
  */
+function buildMergedExistingPages(pagesFile, runtime, sha1, docId) {
+  const rows = new Map()
+  if (pagesFile && existsSync(pagesFile)) {
+    try {
+      for (const line of readFileSync(pagesFile, 'utf8').split('\n')) {
+        const text = line.trim()
+        if (!text) continue
+        try {
+          const row = JSON.parse(text)
+          const page = Number(row?.page)
+          const body = String(row?.text ?? '').trim()
+          if (Number.isInteger(page) && page > 0 && body.length >= MIN_TEXT_CHARS) {
+            rows.set(page, { page, text: body, source: row.source || 'ocr' })
+          }
+        } catch {
+          // 坏行跳过
+        }
+      }
+    } catch {
+      // 读不到旧页文件就当没有
+    }
+  }
+  const dir = join(runtime.library, MINERU_CACHE_DIR, String(sha1 || ''))
+  if (existsSync(dir)) {
+    for (const name of readdirSync(dir)) {
+      const match = /^(\d+)-(\d+)-[^/]+\.json$/.exec(name)
+      if (!match) continue
+      const start = Number(match[1])
+      if (!Number.isInteger(start)) continue
+      let contentList
+      try {
+        contentList = JSON.parse(readFileSync(join(dir, name), 'utf8'))
+      } catch {
+        continue
+      }
+      let pageTexts
+      try {
+        pageTexts = pagesFromContentList(contentList)
+      } catch {
+        continue
+      }
+      for (const [index, body] of pageTexts.entries()) {
+        const page = start + Number(index)
+        const text = String(body ?? '').trim()
+        if (text.length >= MIN_TEXT_CHARS && !rows.has(page)) {
+          rows.set(page, { page, text, source: 'mineru' })
+        }
+      }
+    }
+  }
+  if (rows.size === 0) return ''
+  const out = join(runtime.tmp, docId + '.existing.jsonl')
+  writeFileSync(out, [...rows.values()].sort((a, b) => a.page - b.page).map(row => JSON.stringify(row)).join('\n') + '\n', 'utf8')
+  return out
+}
 async function pageInkRatios(pythonExe, pdfPath, pages) {
   const out = new Map()
   if (!Array.isArray(pages) || pages.length === 0) return out
@@ -873,7 +931,12 @@ export async function indexDocument(input) {
     const pageTimeoutSeconds = Math.max(0, Math.round(Number(settings.ocrTimeoutMs ?? 0) / 1000))
     // MinerU 失败后用户选择本地 OCR：复用已有页文本（MinerU 已完成的页），
     // 只对仍缺文本的页跑本地 OCR，避免把整本书重 OCR。
-    const fallbackFromMineru = /^mineru:/.test(String(cachedMeta?.ocrMode || '')) && existsSync(pagesFile)
+    const fallbackFromMineru = /^mineru:/.test(String(cachedMeta?.ocrMode || ''))
+    // 从 MinerU 失败切本地 OCR：把 pages 文件 + MinerU 缓存里的已有页文本合并，
+    // 只对真正缺文本的页跑本地 OCR。
+    const existingPages = fallbackFromMineru
+      ? buildMergedExistingPages(pagesFile, runtime, cachedMeta?.pdfSha1, doc.docId)
+      : ''
     extract = await runJson(pythonExe, scriptPath('doc_extract.py'), [
       '--pdf', doc.pdfPath,
       '--doc-id', doc.docId,
@@ -884,7 +947,7 @@ export async function indexDocument(input) {
       '--dpi', String(settings.ocrDpi ?? 150),
       '--timeout', String(pageTimeoutSeconds),
       '--stop-file', stopFile,
-      ...(fallbackFromMineru ? ['--existing', pagesFile] : []),
+      ...(existingPages ? ['--existing', existingPages] : []),
       ...(settings.ocrEnabled === false ? ['--no-ocr'] : []),
     ], {
       // 整篇不设硬性总超时（一本扫描书可能要跑很久），只靠"多久没输出"判定卡死。
