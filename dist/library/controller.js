@@ -203,12 +203,20 @@ export function createLibraryController(options) {
   function respondToMineruDecision(useLocalOcr) {
     const current = pendingDecision()
     if (!current) return { ok: false, action: 'stopped', error: '没有待确认的 MinerU 决策', message: '没有待确认的 MinerU 决策' }
+    const kind = String(current.kind || '')
     clearPendingDecision()
     if (useLocalOcr === true) {
       ocrProviderOverride = 'ollama'
-      progress.update({ state: 'idle', phase: 'start', message: '已切换本地 Ollama，继续本轮建索引' })
+      progress.update({ state: 'idle', phase: 'start', message: '已切换本地 Ollama，继续 OCR 并建索引' })
       progress.flush()
-      return { ok: true, action: 'continue', message: '已切换本地 Ollama，继续建索引' }
+      return { ok: true, action: 'continue', message: '已切换本地 Ollama，继续 OCR 并建索引' }
+    }
+    // MinerU 解析失败时选“否”：保持空闲，不启动本地 OCR，也不改动自动同步开关。
+    if (kind === 'failed') {
+      progress.update({ state: 'idle', phase: 'stopped', message: '已保持空闲：未启动本地 OCR，任务未开始' })
+      progress.flush()
+      try { if (slot.busy) requestStop() } catch { /* 忽略 */ }
+      return { ok: true, action: 'stopped', message: '已保持空闲，未启动本地 OCR' }
     }
     progress.update({ state: 'stopped', phase: 'stopped', message: '已停止：MinerU 不可用，自动同步已暂停' })
     progress.flush()

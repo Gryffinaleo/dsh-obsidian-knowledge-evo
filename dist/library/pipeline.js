@@ -697,7 +697,17 @@ async function extractPagesViaMineru(input) {
             rawCode: error.rawCode ?? null,
           })
         }
-        throw error
+        // 其他 MinerU 失败（解析失败/文件过大/网络/服务端错误）不该直接判整篇失败：
+        // 交给面板问用户"是否改用本地 Ollama OCR 继续"。
+        throw new MineruDecisionError({
+          kind: 'failed',
+          message: 'MinerU 无法完成本篇解析：' + String(error?.message || error) + '。是否改用本地 Ollama OCR 继续？',
+          docId: doc.docId,
+          title: doc.title || '',
+          pagesNeeded,
+          pagesRemaining: Math.max(0, quota.remaining - apiPages),
+          rawCode: error?.rawCode ?? null,
+        })
       }
       contentList = parsed.contentList
       // 只有真正调用过 API 的页段才记账；缓存命中不重复扣额度。
@@ -802,6 +812,9 @@ export async function indexDocument(input) {
   } else {
     report('extract')
     const pageTimeoutSeconds = Math.max(0, Math.round(Number(settings.ocrTimeoutMs ?? 0) / 1000))
+    // MinerU 失败后用户选择本地 OCR：复用已有页文本（MinerU 已完成的页），
+    // 只对仍缺文本的页跑本地 OCR，避免把整本书重 OCR。
+    const fallbackFromMineru = /^mineru:/.test(String(cachedMeta?.ocrMode || '')) && existsSync(pagesFile)
     extract = await runJson(pythonExe, scriptPath('doc_extract.py'), [
       '--pdf', doc.pdfPath,
       '--doc-id', doc.docId,
@@ -812,6 +825,7 @@ export async function indexDocument(input) {
       '--dpi', String(settings.ocrDpi ?? 150),
       '--timeout', String(pageTimeoutSeconds),
       '--stop-file', stopFile,
+      ...(fallbackFromMineru ? ['--existing', pagesFile] : []),
       ...(settings.ocrEnabled === false ? ['--no-ocr'] : []),
     ], {
       // 整篇不设硬性总超时（一本扫描书可能要跑很久），只靠"多久没输出"判定卡死。

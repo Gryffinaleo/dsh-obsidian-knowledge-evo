@@ -419,6 +419,9 @@ test('面板视图：MinerU 额度与待确认气泡字段（绝不含 Token）'
     const prompt = promptView({ kind: 'quota', message: '额度不足', docId: 'A', pagesNeeded: 20, pagesRemaining: 3, dailyLimit: 2000 })
     assert.equal(prompt.kind, 'quota')
     assert.equal(prompt.pagesNeeded, 20)
+    // MinerU 解析失败也是一种独立决策：界面按 failed 显示“改用本地 OCR / 保持空闲”。
+    const failed = promptView({ kind: 'failed', message: 'MinerU 无法完成本篇解析', docId: 'B' })
+    assert.equal(failed.kind, 'failed')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

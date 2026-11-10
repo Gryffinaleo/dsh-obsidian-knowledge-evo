@@ -245,6 +245,10 @@
           'prompt.useLocal': '是，用本地 Ollama 继续',
           'prompt.stop': '否，停止任务并暂停同步',
           'prompt.hint': '选“否”会停止当前任务并暂停自动同步；之后可在设置里永久切换 OCR 后端。',
+          'prompt.titleFailed': 'MinerU 解析失败',
+          'prompt.useLocalFailed': '是，改用本地 OCR 继续',
+          'prompt.stopFailed': '否，保持空闲',
+          'prompt.hintFailed': '选“是”会用本地 Ollama 把本篇未完成的页 OCR 完再建索引；选“否”不启动本地 OCR，任务保持空闲。',
           'prompt.detail': '本篇需要 {need} 页，今日剩余 {left} 页（上限 {limit} 页/天）',
           'phase.mineru:plan': 'MinerU 规划页段',
           'phase.mineru:upload': 'MinerU 上传',
@@ -462,6 +466,10 @@
           'prompt.useLocal': 'Yes, continue with local Ollama',
           'prompt.stop': 'No, stop task and pause sync',
           'prompt.hint': 'Choosing No stops the current task and pauses automatic sync. You can change the OCR backend permanently in settings.',
+          'prompt.titleFailed': 'MinerU parsing failed',
+          'prompt.useLocalFailed': 'Yes, continue with local OCR',
+          'prompt.stopFailed': 'No, stay idle',
+          'prompt.hintFailed': 'Yes uses local Ollama to OCR the unfinished pages of this document, then indexes it. No starts no local OCR and leaves the task idle.',
           'prompt.detail': 'This document needs {need} pages; {left} pages left today (limit {limit}/day).',
           'phase.mineru:plan': 'MinerU planning pages',
           'phase.mineru:upload': 'MinerU uploading',
@@ -869,6 +877,8 @@
         var t = props.t
         var prompt = props.prompt || {}
         var busy = props.pending !== null
+        // kind=failed：MinerU 解析失败；kind=quota/token：额度/凭据问题。
+        var failed = prompt.kind === 'failed'
         var detail = num(prompt.pagesNeeded) > 0
           ? fill(t('prompt.detail'), {
             need: fmtNum(prompt.pagesNeeded),
@@ -877,20 +887,20 @@
           })
           : ''
         return h('section', { className: 'oke-prompt', role: 'alert' },
-          h('div', { className: 'oke-prompt-title' }, t('prompt.title')),
+          h('div', { className: 'oke-prompt-title' }, t(failed ? 'prompt.titleFailed' : 'prompt.title')),
           h('div', { className: 'oke-modal-text' }, String(prompt.message || '')),
           detail ? h('div', { className: 'oke-modal-hint' }, detail) : null,
-          h('div', { className: 'oke-modal-hint' }, t('prompt.hint')),
+          h('div', { className: 'oke-modal-hint' }, t(failed ? 'prompt.hintFailed' : 'prompt.hint')),
           busy ? h('div', { className: 'oke-modal-hint' }, t('action.working')) : null,
           h('div', { className: 'oke-modal-actions' },
             h(Btn, {
               primary: true,
-              label: busy ? t('action.working') : t('prompt.useLocal'),
+              label: busy ? t('action.working') : t(failed ? 'prompt.useLocalFailed' : 'prompt.useLocal'),
               disabled: busy,
               onClick: function () { props.onUseLocal() }
             }),
             h(Btn, {
-              label: busy ? t('action.working') : t('prompt.stop'),
+              label: busy ? t('action.working') : t(failed ? 'prompt.stopFailed' : 'prompt.stop'),
               disabled: busy,
               onClick: function () { props.onStop() }
             })

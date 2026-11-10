@@ -124,7 +124,7 @@ def prescan(doc, limit, min_text_chars):
 
 
 def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout, use_ocr, min_text_chars,
-        max_pages, stop_file=""):
+        max_pages, stop_file="", existing=None):
     started = time.time()
     doc = pymupdf.open(pdf)
     total = doc.page_count
@@ -132,6 +132,7 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
     digest = ocr_mod.pdf_digest(pdf) if use_ocr else ""
     if use_ocr:
         os.makedirs(ocr_cache, exist_ok=True)
+    existing_rows = existing or {}
     texts, ocr_total = prescan(doc, limit, min_text_chars)
     progress({"kind": "doc", "docId": doc_id, "pages": limit, "totalPages": total,
               "textPages": limit - ocr_total, "ocrTotal": ocr_total if use_ocr else 0,
@@ -153,6 +154,22 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
             break
         page = doc[page_no - 1]
         body = texts[page_no - 1]
+        # MinerU 失败后转本地 OCR：已有页文本（例如 MinerU 已完成的页）直接复用，
+        # 只对本页仍缺文本的部分跑本地 OCR——不是把整本书重 OCR 一遍。
+        previous = existing_rows.get(page_no) if existing_rows else None
+        previous_text = str((previous or {}).get("text") or "").strip()
+        if len(previous_text) >= min_text_chars:
+            previous_source = previous.get("source") or "ocr"
+            rows.append({"page": page_no, "text": previous_text, "source": previous_source, "chars": len(previous_text)})
+            if previous_source == "text":
+                text_pages += 1
+            else:
+                ocr_pages += 1
+            if page_no % 25 == 0 or page_no == limit:
+                progress({"kind": "page", "page": page_no, "pages": limit, "ocr": False,
+                          "cached": True, "failed": False, "ocrDone": ocr_pages,
+                          "ocrFailed": failed, "ocrSkipped": given_up, "elapsed": 0})
+            continue
         source = "text"
         low_text = len(body) < min_text_chars
         page_ocr_failed = False
@@ -264,14 +281,28 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--min-text-chars", type=int, default=ocr_mod.MIN_TEXT_CHARS)
     ap.add_argument("--max-pages", type=int, default=0)
     ap.add_argument("--no-ocr", action="store_true")
+    ap.add_argument("--existing", default="", help="已有的页 JSONL：其中已有文本的页直接复用（MinerU 失败转本地 OCR 时用）")
     ap.add_argument("--stop-file", default="", help="宿主写入这个文件后，逐页循环在下一页之前停下")
     args = ap.parse_args(argv)
     if not os.path.isfile(args.pdf):
         return fail("PDF 不存在：%s" % args.pdf)
+    existing_rows = {}
+    if args.existing and os.path.isfile(args.existing):
+        try:
+            for line in open(args.existing, encoding="utf-8"):
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                page_no = int(row.get("page") or 0)
+                if page_no > 0 and str(row.get("text") or "").strip():
+                    existing_rows[page_no] = row
+        except Exception:  # noqa: BLE001 - 读不到旧页文件就当没有
+            existing_rows = {}
     try:
         emit(run(args.pdf, args.doc_id, args.out, args.ocr_cache or os.path.join(os.path.dirname(args.out), "ocr"),
                  args.ocr_model, args.host, args.dpi, args.num_ctx, args.prompt, args.timeout, not args.no_ocr,
-                 args.min_text_chars, args.max_pages, args.stop_file))
+                 args.min_text_chars, args.max_pages, args.stop_file, existing_rows))
     except Exception as exc:  # noqa: BLE001
         return fail(str(exc))
     return 0

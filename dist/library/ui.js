@@ -599,7 +599,7 @@ export function mineruView(controller, settings, state) {
 export function promptView(pending) {
   if (!isPlainObject(pending)) return null
   return {
-    kind: pending.kind === 'token' ? 'token' : 'quota',
+    kind: ['token', 'quota', 'failed'].includes(pending.kind) ? pending.kind : 'quota',
     message: String(pending.message || 'MinerU 需要确认后才能继续'),
     docId: pending.docId ? String(pending.docId) : '',
     title: pending.title ? String(pending.title) : '',
@@ -970,7 +970,7 @@ function writeUiReadyMarker(controller) {
       at: new Date().toISOString(),
       routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
       pid: process.pid,
-      build: '2.2.7-ui',
+      build: '2.2.8-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由
