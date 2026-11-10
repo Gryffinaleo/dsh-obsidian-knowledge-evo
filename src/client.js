@@ -1115,9 +1115,13 @@
           ),
           h('div', { className: 'oke-rows' },
             h(InfoRow, { label: t('queue.remaining'), value: fill(t('queue.remainingValue'), { n: fmtNum(queue.remainingDocs) }) }),
-            h(InfoRow, { label: t('queue.pendingOcr'), value: fill(t('queue.pendingOcrValue'), { docs: fmtNum(queue.pendingOcrDocs), pages: fmtNum(queue.pendingOcrPages) }) }),
+            num(queue.pendingOcrPages) > 0
+              ? h(InfoRow, { label: t('queue.pendingOcr'), value: fill(t('queue.pendingOcrValue'), { docs: fmtNum(queue.pendingOcrDocs), pages: fmtNum(queue.pendingOcrPages) }) })
+              : null,
             h(InfoRow, { label: t('queue.notIndexed'), value: fill(t('queue.notIndexedValue'), { n: fmtNum(queue.notIndexedDocs) }) }),
-            h(InfoRow, { label: t('queue.eta'), value: fmtEta(queue.etaHours, t) })
+            num(queue.pendingOcrPages) > 0
+              ? h(InfoRow, { label: t('queue.eta'), value: fmtEta(queue.etaHours, t) })
+              : null
           ),
           num(queue.mirrorMissing) > 0
             ? h('div', { className: 'oke-warn', role: 'status' }, fill(t('queue.mirrorMissing'), { n: fmtNum(queue.mirrorMissing) }))
@@ -1237,35 +1241,43 @@
           ocrNote = h('div', { className: 'oke-warn', role: 'status' }, t('ocr.notRunning'))
         }
 
-        var ocrSection = h('section', { className: 'oke-section' },
-          h('h3', { className: 'oke-section-title' },
-            h('span', null, t('ocr.title')),
-            h('b', null, percent + '%')
-          ),
-          h('div', { className: 'oke-bar' },
-            h('div', { className: 'oke-bar-fill', style: { width: percent + '%' } })
-          ),
-          h('div', { className: 'oke-bar-meta' },
-            h('span', null, t('ocr.done') + ' ' + fmtNum(done)),
-            h('span', null, t('ocr.pending') + ' ' + fmtNum(pendingPages))
-          ),
-          h('div', { className: 'oke-rows' },
-            h(InfoRow, {
-              label: t(ocr.rateSource === 'last-page' ? 'ocr.rate.lastPage' : (ocr.rateSource === 'run-average' ? 'ocr.rate.runAvg' : 'ocr.rate')),
-              value: fmtRate(ocr.secPerPage, t)
-            }),
-            h(InfoRow, { label: t('ocr.eta'), value: fmtEta(ocr.etaHours, t) })
-          ),
-          ocrNote
-        )
+        // OCR 只对这一批扫描页有意义：没有待 OCR、也没做过 OCR 时整块隐藏，
+        // 把侧边栏空间留给队列/当前任务等真正需要看的内容。
+        var ocrHasWork = pendingPages > 0 || done > 0
+        var ocrSection = null
+        if (ocrHasWork) {
+          ocrSection = h('section', { className: 'oke-section' },
+            h('h3', { className: 'oke-section-title' },
+              h('span', null, t('ocr.title')),
+              h('b', null, percent + '%')
+            ),
+            h('div', { className: 'oke-bar' },
+              h('div', { className: 'oke-bar-fill', style: { width: percent + '%' } })
+            ),
+            h('div', { className: 'oke-bar-meta' },
+              h('span', null, t('ocr.done') + ' ' + fmtNum(done)),
+              h('span', null, t('ocr.pending') + ' ' + fmtNum(pendingPages))
+            ),
+            h('div', { className: 'oke-rows' },
+              h(InfoRow, {
+                label: t(ocr.rateSource === 'last-page' ? 'ocr.rate.lastPage' : (ocr.rateSource === 'run-average' ? 'ocr.rate.runAvg' : 'ocr.rate')),
+                value: fmtRate(ocr.secPerPage, t)
+              }),
+              h(InfoRow, { label: t('ocr.eta'), value: fmtEta(ocr.etaHours, t) })
+            ),
+            ocrNote
+          )
+        }
 
-        var trendSection = h('section', { className: 'oke-section' },
-          h('h3', { className: 'oke-section-title' },
-            h('span', null, t('trend.title')),
-            h('b', null, t('trend.legend', { n: trend.length }))
-          ),
-          h(Spark, { trend: trend, pick: 'ocrPages', t: t, label: t('trend.title') })
-        )
+        var trendSection = ocrHasWork && trend.length
+          ? h('section', { className: 'oke-section' },
+            h('h3', { className: 'oke-section-title' },
+              h('span', null, t('trend.title')),
+              h('b', null, t('trend.legend', { n: trend.length }))
+            ),
+            h(Spark, { trend: trend, pick: 'ocrPages', t: t, label: t('trend.title') })
+          )
+          : null
 
         // 上一次动作 + 结果（act 立即返回后，后台任务的成功/失败都在这里落下）。
         var lastAction = snap.lastAction && typeof snap.lastAction === 'object' ? snap.lastAction : null

@@ -842,9 +842,25 @@ async function handleAct(controller, req) {
     if (lock && !isLockStale(lock)) {
       return okEnvelope({ message: '已有任务在跑（' + describeLock(lock) + '），请稍后再试' })
     }
+    if (action === 'start') {
+      // 先做一次轻量检查：没有新文献、也没有待办时直接告知，不跑 90 秒同步。
+      const check = await attemptAsync(() => controller.startCheck(), null)
+      if (check && check.needsSync !== true && check.needsIndex !== true) {
+        return okEnvelope({ message: '没有新文献，也没有待办任务（已索引 ' + toCount(check.indexedDocs) + ' 篇）' })
+      }
+      // 没有 Zotero 新条目时跳过同步，直接继续建索引。
+      const kind = check && check.needsSync !== true ? 'index' : 'start'
+      if (!startTask(controller, kind)) return failEnvelope('internal', '控制器缺少 ' + kind + ' 能力')
+      const parts = []
+      if (!check || check.needsSync !== false) parts.push('同步 Zotero 变更')
+      if (check && check.needsIndex === true) {
+        parts.push('建索引（' + toCount(check.unindexed) + ' 篇待索引 · ' + toCount(check.pendingOcrPages) + ' 页待 OCR）')
+      }
+      const prefix = check && check.needsSync === false ? '没有新文献；' : ''
+      return okEnvelope({ message: prefix + '已开始：' + parts.join('，') })
+    }
     if (!startTask(controller, action)) return failEnvelope('internal', '控制器缺少 ' + action + ' 能力')
-    const started = action === 'sync' ? '已开始同步' : (action === 'start' ? '已开始：先补齐镜像，再继续建索引' : '已开始建索引')
-    return okEnvelope({ message: started })
+    return okEnvelope({ message: action === 'sync' ? '已开始同步' : '已开始建索引' })
   }
   if (action === 'pause') {
     const next = attempt(() => controller.pause(), null)
@@ -954,7 +970,7 @@ function writeUiReadyMarker(controller) {
       at: new Date().toISOString(),
       routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
       pid: process.pid,
-      build: '2.2.6-ui',
+      build: '2.2.7-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由

@@ -674,6 +674,54 @@ export function createLibraryController(options) {
     return { ...indexed, synced: { total: synced.total, mirrored: synced.mirrored, unchanged: synced.unchanged, skippedNoPdf: synced.skippedNoPdf } }
   }
 
+  /**
+   * 点「开始/继续任务」前的轻量检查：是否需要同步、是否还有索引/OCR 待办。
+   *
+   * 只比较 Zotero 顶层条目总数（一次 listItems limit=1）与上次全量同步的结果，
+   * 不扫描 341 条详情；条目被编辑（不是新增/删除）时由文件事件自动同步负责。
+   */
+  async function startCheck() {
+    const current = state()
+    const docs = indexDocs()
+    const indexed = new Map(readDocs(baseDir).map(doc => [doc.docId, doc]))
+    const unindexed = docs.filter(doc => !indexed.has(doc.docId))
+    let pendingOcrDocs = 0
+    let pendingOcrPages = 0
+    for (const record of indexed.values()) {
+      const pages = Number(record?.needsOcr) || 0
+      if (pages > 0) {
+        pendingOcrDocs += 1
+        pendingOcrPages += pages
+      }
+    }
+    const knownTotal = Number(current.lastRunResult?.total) || 0
+    let liveTotal = knownTotal
+    const reader = createZoteroReader(ctx)
+    if (reader) {
+      try {
+        const page = await reader.listItems({ limit: 1 })
+        liveTotal = Number(page?.total) || knownTotal
+      } catch {
+        // 服务暂时不可用：当作需要同步，由同步自己报错。
+      }
+    }
+    const interrupted = current.interrupted && typeof current.interrupted === 'object' ? current.interrupted : null
+    const needsSync = !current.lastRunAt || liveTotal !== knownTotal || Number(current.pendingEvents) > 0
+    const needsIndex = unindexed.length > 0 || Boolean(interrupted) || pendingOcrPages > 0
+    return {
+      needsSync,
+      needsIndex,
+      unindexed: unindexed.length,
+      pendingOcrDocs,
+      pendingOcrPages,
+      interrupted: Boolean(interrupted),
+      liveTotal,
+      knownTotal,
+      totalDocs: docs.length,
+      indexedDocs: docs.length - unindexed.length,
+    }
+  }
+
   async function runSearch(input = {}) {
     const exe = await python()
     return searchIndex({
@@ -701,6 +749,7 @@ export function createLibraryController(options) {
     runIndex,
     runSync,
     runStart,
+    startCheck,
     runSearch,
     get busy() {
       return slot.busy
