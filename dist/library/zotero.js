@@ -115,6 +115,45 @@ export function createZoteroReader(ctx) {
     async itemDetail(ref) {
       return withSignal(signal => service.item({ ref, include: ['attachments', 'notes'] }, signal))
     },
+    /**
+     * 全部集合的 refKey → 路径（如 `['808','Clutter']`）。
+     *
+     * 条目详情里的 `collections` 只有名字没有父级；镜像要按 Zotero 分类落目录，
+     * 必须先用 browse 递归把集合树展开。集合数量很少，整棵树缓存一次即可。
+     * @returns {Promise<Map<string,string[]>>}
+     */
+    async listCollections() {
+      if (typeof service.browse !== 'function') return new Map()
+      const map = new Map()
+      const queue = [null]
+      let guard = 0
+      while (queue.length > 0 && guard < 2000) {
+        guard += 1
+        const parentRef = queue.shift()
+        let offset = 0
+        for (;;) {
+          const page = await withSignal(signal => service.browse({
+            kind: 'collections',
+            ...(parentRef ? { parentRef } : {}),
+            offset,
+            limit: 50,
+          }, signal))
+          const items = Array.isArray(page?.items) ? page.items : []
+          for (const item of items) {
+            const key = refKey(item?.ref)
+            if (!key) continue
+            const path = Array.isArray(item.path) && item.path.length > 0
+              ? item.path.map(segment => String(segment))
+              : [String(item.name || key)]
+            map.set(key, path)
+            if (item.ref) queue.push(item.ref)
+          }
+          if (page?.nextOffset === null || page?.nextOffset === undefined) break
+          offset = Number(page.nextOffset) || 0
+        }
+      }
+      return map
+    },
   }
 }
 

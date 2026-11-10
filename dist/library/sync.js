@@ -74,6 +74,7 @@ export function noteFrontmatter(fields) {
     line('doi', fields.doi),
     line('citekey', fields.citekey),
     line('zotero', fields.zoteroRef),
+    Array.isArray(fields.collections) && fields.collections.length ? 'collections: ' + JSON.stringify(fields.collections) : null,
     Array.isArray(fields.tags) && fields.tags.length ? 'tags: ' + JSON.stringify(fields.tags) : null,
     '---',
   ].filter(Boolean)
@@ -88,6 +89,7 @@ export function managedSection(fields) {
     rows.push('- ' + label + '：' + value)
   }
   push('类型', fields.itemType)
+  push('分类', (fields.collections ?? []).join('；'))
   push('作者', (fields.authors ?? []).join('；'))
   push('年份', fields.year)
   push('来源', fields.venue)
@@ -207,14 +209,30 @@ export function figureCommand(settings, pdfAbs, outDirAbs) {
   ]
 }
 
-export async function mirrorItem(input) {  const { detail, settings, vault, pythonExe, force = false, previous = null, dryRun = false, logger, indexRecords = {} } = input
+export async function mirrorItem(input) {
+  const { detail, settings, vault, pythonExe, force = false, previous = null, dryRun = false, logger, indexRecords = {}, collectionPaths = new Map() } = input
   // 条目身份与附件身份分开：itemKey 稳定、用来识别"同一条目"，docId 用主附件
   // key（storage 目录名），与 docs.jsonl / 既有向量索引保持同一口径。
   const itemKey = refKey(detail?.ref)
   if (!itemKey) throw new Error('条目 ref 里取不到 key')
   const zoteroDataDir = settings.zoteroDataDir
   const itemType = detail.itemType ?? ''
-  const zone = zoneForItemType(itemType)
+  // Zotero 分类 → 集合路径。Knowledge 集合（及其子集合）进 01Knowledge；
+  // 其余按完整集合路径落到 02Literature 下（如 02Literature/808/Clutter）。
+  const collectionList = Array.isArray(detail.collections) ? detail.collections : []
+  const itemCollections = []
+  for (const entry of collectionList) {
+    const key = refKey(entry?.ref)
+    const path = key ? collectionPaths.get(key) : null
+    if (Array.isArray(path) && path.length > 0) itemCollections.push(path)
+    else if (entry?.name) itemCollections.push([String(entry.name)])
+  }
+  const knowledgeCollection = itemCollections.find(path => String(path[0] ?? '').toLowerCase() === 'knowledge')
+  const zone = knowledgeCollection ? 'knowledge' : 'literature'
+  const primaryCollection = knowledgeCollection || itemCollections[0] || null
+  const collectionLabel = primaryCollection ? primaryCollection.join('/') : ''
+  // 01Knowledge 本身就是 Knowledge 区，不再多套一层 Knowledge/ 子目录。
+  const collectionPath = zone === 'knowledge' ? '' : collectionLabel
   const authors = authorsOf(detail.creators)
   const fields = {
     title: detail.title ?? '',
@@ -228,6 +246,8 @@ export async function mirrorItem(input) {  const { detail, settings, vault, pyth
     itemType,
     tags: Array.isArray(detail.tags) ? detail.tags : [],
     abstract: detail.abstract ?? '',
+    collections: itemCollections.map(path => path.join('/')),
+    primaryCollection: collectionLabel,
   }
 
   // 主 PDF：优先 bestAttachment 的 key，其次在 attachments 里逐个试 storage 目录。
@@ -257,7 +277,7 @@ export async function mirrorItem(input) {  const { detail, settings, vault, pyth
   const attachments = storageFiles(zoteroDataDir, mainKey).map(fileName => ({ fileName }))
   const plan = planItemLayout({ attachments })
   const noteStem = plan.mainStem || stemName(mainFile)
-  const noteRel = notePath({ zone, noteStem })
+  const noteRel = notePath({ zone, noteStem, collectionPath })
   const figuresDirRel = [ZONES[zone], 'figures', noteStem].join('/')
 
   // 重命名：旧路径还在、新路径不同 → 移到 .trash 之外的原位改名。
@@ -275,6 +295,11 @@ export async function mirrorItem(input) {  const { detail, settings, vault, pyth
   // 出现，不会被 figures.py 的耗时拖住。图片与补充材料抽完后同一函数会再写一次。
   let noteWritten = false
   let figures = Array.isArray(previous?.figures) ? previous.figures : []
+  // 分类迁移导致 zone 变化（例如硕士论文从 01Knowledge 移到 02Literature）时，
+  // 旧图片还在原 zone 的 figures/ 下，链接会失效：重抽一次图片。
+  const previousZone = previous?.notePath ? String(previous.notePath).split('/')[0] : ''
+  const zoneChanged = Boolean(previousZone) && previousZone !== ZONES[zone]
+  if (zoneChanged) figures = []
   let supplementary = Array.isArray(previous?.supplementary) ? previous.supplementary : []
   const renderStatus = () => renderIndexStatus(indexRecord, { model: settings.embedModel })
   const writeNote = nextFields => {
@@ -403,6 +428,13 @@ export async function syncLibrary(input) {
   const live = new Set()
   let offset = 0
   const PAGE = 100
+  // 集合树整轮缓存一次：条目详情里的 collections 只有名字，需要路径才能落目录。
+  let collectionPaths = new Map()
+  try {
+    if (reader && typeof reader.listCollections === 'function') collectionPaths = await reader.listCollections()
+  } catch (error) {
+    if (logger) logger.warn?.('[library] 读取 Zotero 集合树失败（本轮按无分类镜像）：' + String(error?.message || error))
+  }
 
   for (;;) {
     if (typeof shouldStop === 'function' && shouldStop()) {
@@ -425,7 +457,7 @@ export async function syncLibrary(input) {
       try {
         const previous = previousRecordFor(state.docs, itemKey)
         const detail = await reader.itemDetail(row.ref)
-        const record = await mirrorItemImpl({ detail, settings, vault, pythonExe, force, previous, dryRun, logger, indexRecords })
+        const record = await mirrorItemImpl({ detail, settings, vault, pythonExe, force, previous, dryRun, logger, indexRecords, collectionPaths })
         const recordKey = record.docId || itemKey
         live.add(recordKey)
         if (record.skipped) {
@@ -447,6 +479,8 @@ export async function syncLibrary(input) {
           mainPdf: record.pdfPath ?? previous?.mainPdf ?? '',
           pdfStem: record.pdfStem ?? previous?.pdfStem ?? '',
           notePath: record.notePath ?? previous?.notePath ?? '',
+          collections: record.collections ?? previous?.collections ?? [],
+          primaryCollection: record.primaryCollection ?? previous?.primaryCollection ?? '',
           figures: record.figures ?? previous?.figures ?? [],
           supplementary: record.supplementary ?? previous?.supplementary ?? [],
           updatedAt: new Date().toISOString(),

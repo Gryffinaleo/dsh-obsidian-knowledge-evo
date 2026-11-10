@@ -714,7 +714,12 @@ export function createLibraryController(options) {
       }
     }
     const interrupted = current.interrupted && typeof current.interrupted === 'object' ? current.interrupted : null
-    const needsSync = !current.lastRunAt || liveTotal !== knownTotal || Number(current.pendingEvents) > 0
+    // 老记录还没有 collections 字段：说明这条库还没按 Zotero 分类迁移过，
+    // 需要先跑一次同步把笔记挪到对应目录（不会重嵌向量）。
+    const needsCollectionMigration = Object.values(current.docs ?? {})
+      .some(record => record && typeof record === 'object' && !Array.isArray(record.collections))
+    const needsSync = !current.lastRunAt || liveTotal !== knownTotal
+      || Number(current.pendingEvents) > 0 || needsCollectionMigration
     const needsIndex = unindexed.length > 0 || Boolean(interrupted) || pendingOcrPages > 0
     return {
       needsSync,

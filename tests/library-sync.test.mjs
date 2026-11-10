@@ -10,6 +10,7 @@ import {
   figureCommand,
   managedSection,
   mergeManaged,
+  mirrorItem,
   moveToTrash,
   parseCitekey,
   recordFiles,
@@ -234,3 +235,43 @@ test('syncLibrary 被停止时：已扫到的篇目并入 docs，不做整表替
   assert.deepEqual(Object.keys(merged[0]), ['B1B1B1B1'])
 })
 
+
+test('镜像落位按 Zotero 集合：Knowledge→01Knowledge，其它→02Literature/<集合路径>', async () => {
+  const vault = tempDir('collections')
+  const zotero = join(vault, 'Zotero')
+  const storageKey = 'AAAA1111'
+  mkdirSync(join(zotero, 'storage', storageKey), { recursive: true })
+  writeFileSync(join(zotero, 'storage', storageKey, 'X - 2020 - Y.pdf'), 'x')
+  const settings = { zoteroDataDir: zotero, ocrDpi: 150, embedModel: 'bge-m3:latest' }
+  const collectionPaths = new Map([
+    ['COLL1234', ['808', 'Clutter']],
+    ['KNOW1234', ['Knowledge']],
+  ])
+  const baseDetail = {
+    ref: 'zotero://user/0/item/ITEM1111',
+    itemType: 'journalArticle',
+    title: 'X',
+    creators: [],
+    tags: [],
+    bestAttachment: { ref: 'zotero://user/0/attachment/' + storageKey },
+    attachments: { items: [] },
+  }
+  try {
+    const under808 = await mirrorItem({
+      detail: { ...baseDetail, collections: [{ ref: 'zotero://user/0/collection/COLL1234', name: 'Clutter' }] },
+      settings, vault, pythonExe: 'python', dryRun: true, collectionPaths,
+    })
+    assert.match(under808.notePath, /^02Literature\/808\/Clutter\//)
+    assert.deepEqual(under808.collections, ['808/Clutter'])
+
+    const underKnowledge = await mirrorItem({
+      detail: { ...baseDetail, itemType: 'book', collections: [{ ref: 'zotero://user/0/collection/KNOW1234', name: 'Knowledge' }] },
+      settings, vault, pythonExe: 'python', dryRun: true, collectionPaths,
+    })
+    // Knowledge 区不套 Knowledge 子目录
+    assert.match(underKnowledge.notePath, /^01Knowledge\//)
+    assert.deepEqual(underKnowledge.collections, ['Knowledge'])
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})

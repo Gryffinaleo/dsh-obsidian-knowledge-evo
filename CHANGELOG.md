@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 2.2.12 — 按 Zotero 集合分类镜像（2026-11-10）
+
+### 修复：镜像落位不再按条目类型硬分
+- 旧逻辑按 `itemType` 分：book/thesis/manuscript 一律进 `01Knowledge`，导致 808/Clutter 下的硕士论文被混进 Knowledge 区。
+- 现在按 **Zotero 集合树** 落位（`zotero.browse(kind:'collections')` 递归取路径）：
+  - 集合路径以 `Knowledge` 开头的条目 → `01Knowledge/`（Knowledge 区，不再多套一层 Knowledge 子目录）；
+  - 其它条目 → `02Literature/<集合路径>/`，例如 `02Literature/808/Clutter/《雷达杂波建模与评估方法研究》.md`；
+  - 无集合的条目 → `02Literature/` 根目录。
+- 笔记 frontmatter 新增 `collections: [...]`，受管区「元数据」新增「分类：808/Clutter」，分类样式可见。
+- 迁移：下一轮同步会把已存在的旧笔记按 `previous.notePath` 原位移动到新目录；只更新笔记路径/元数据，**不重嵌向量**；跨 zone 移动的（如硕士论文从 01Knowledge 到 02Literature）会重抽一次图片。
+- `startCheck` 检测到旧记录没有 `collections` 字段时强制先同步，避免「点开始只跑索引、分类不迁移」。
+
 ## 2.2.11 — 空白页自动判定，不再误报“MinerU 无法解析”（2026-11-10）
 
 ### 问题
