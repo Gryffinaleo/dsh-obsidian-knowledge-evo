@@ -438,6 +438,31 @@ export function canReuseExtract(meta, wanted = {}) {
 export const MIN_TEXT_CHARS = 10
 /** MinerU 结果内容列表的本地缓存目录名（在运行期目录下）。 */
 export const MINERU_CACHE_DIR = 'mineru-cache'
+/** 缺文本页的墨迹占比低于它 → 判定为空白页（扫描书的章节隔页/装订背面）。 */
+export const BLANK_INK_RATIO = 0.01
+
+/**
+ * 测量指定页的墨迹占比（0..1）。失败时返回空 Map（按“不是空白页”处理，
+ * 宁可多问一次用户，也不要把有内容的页静默当成空白）。
+ */
+async function pageInkRatios(pythonExe, pdfPath, pages) {
+  const out = new Map()
+  if (!Array.isArray(pages) || pages.length === 0) return out
+  try {
+    const result = await runJson(pythonExe, scriptPath('page_ink.py'), [
+      '--pdf', pdfPath,
+      '--pages', pages.join(','),
+    ], { timeoutMs: 120000, idleTimeoutMs: 60000 })
+    for (const row of Array.isArray(result?.pages) ? result.pages : []) {
+      const page = Number(row?.page)
+      const ink = Number(row?.ink)
+      if (Number.isInteger(page) && Number.isFinite(ink)) out.set(page, ink)
+    }
+  } catch {
+    // 测量失败就当没有空白页信息
+  }
+  return out
+}
 
 /** 停止标记文件：面板「停止当前任务」写它，python 与 MinerU 轮询都会检查。 */
 export function stopFilePath(runtime) {
@@ -731,23 +756,39 @@ async function extractPagesViaMineru(input) {
   let ocrPages = 0
   let needsOcr = 0
   let chars = 0
-  // MinerU 请求了这些页却一页文本都没返回（常见于空白页/纯图表页）：
-  // 这不是“文档已 OCR 完”，而是这一轮无法完成，交给用户决定是否改用本地 OCR。
+  // MinerU 请求了这些页却没有返回文本：先区分"真空白页"和"有内容但没解析出来"。
+  // 空白页（扫描书的章节隔页/装订背面）本地 OCR 也只会得到空文本，不该反复问用户；
+  // 只有确实有墨迹的页才需要拿本地 OCR 再试一次。
   const missingRequested = requestedPages.filter(page => !byPage.has(page))
-  if (requestedPages.length > 0 && missingRequested.length > 0) {
+  const blankPages = new Set()
+  let contentMissing = missingRequested
+  if (missingRequested.length > 0) {
+    const ink = await pageInkRatios(pythonExe, doc.pdfPath, missingRequested)
+    for (const page of missingRequested) {
+      const ratio = ink.get(page)
+      if (ratio !== undefined && ratio < BLANK_INK_RATIO) blankPages.add(page)
+    }
+    contentMissing = missingRequested.filter(page => !blankPages.has(page))
+  }
+  if (contentMissing.length > 0) {
+    const blankNote = blankPages.size > 0 ? '（另有 ' + blankPages.size + ' 页空白页已自动标记，无需 OCR）' : ''
     throw new MineruDecisionError({
       kind: 'failed',
-      message: 'MinerU 完成后仍有 ' + missingRequested.length + '/' + requestedPages.length
-        + ' 页没有文本（可能空白页/图表页），本篇无法完成 OCR。是否改用本地 OCR 补这些页？',
+      message: 'MinerU 完成后仍有 ' + contentMissing.length + '/' + requestedPages.length
+        + ' 页没有文本' + blankNote + '，本篇无法完成 OCR。是否改用本地 OCR 补这些页？',
       docId: doc.docId,
       title: doc.title || '',
-      pagesNeeded: missingRequested.length,
+      pagesNeeded: contentMissing.length,
       pagesRemaining: Math.max(0, quota.remaining - apiPages),
       rawCode: null,
     })
   }
   const merged = rows.map(row => {
     const page = Number(row.page)
+    if (blankPages.has(page)) {
+      // 真空白页：不产生 chunks，也不算 needsOcr；下次直接复用提取结果。
+      return { ...row, text: '', source: 'blank', blank: true, chars: 0 }
+    }
     const mineruText = byPage.get(page)
     if (mineruText) {
       ocrPages += 1
