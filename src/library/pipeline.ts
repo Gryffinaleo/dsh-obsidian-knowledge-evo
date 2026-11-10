@@ -731,6 +731,20 @@ async function extractPagesViaMineru(input) {
   let ocrPages = 0
   let needsOcr = 0
   let chars = 0
+  // MinerU 请求了这些页却一页文本都没返回（常见于空白页/纯图表页）：
+  // 这不是“文档已 OCR 完”，而是这一轮无法完成，交给用户决定是否改用本地 OCR。
+  const missingRequested = requestedPages.filter(page => !byPage.has(page))
+  if (requestedPages.length > 0 && missingRequested.length === requestedPages.length) {
+    throw new MineruDecisionError({
+      kind: 'failed',
+      message: 'MinerU 未返回任何文本（请求 ' + requestedPages.length + ' 页），本篇无法完成 OCR。是否改用本地 OCR 补这些页？',
+      docId: doc.docId,
+      title: doc.title || '',
+      pagesNeeded: requestedPages.length,
+      pagesRemaining: Math.max(0, quota.remaining - apiPages),
+      rawCode: null,
+    })
+  }
   const merged = rows.map(row => {
     const page = Number(row.page)
     const mineruText = byPage.get(page)
@@ -791,6 +805,9 @@ export async function indexDocument(input) {
       : String(settings.ocrModel || 'default')
   const reusable = !force && existsSync(pagesFile)
     && canReuseExtract(cachedMeta, { pdfSha1: stamp.pdfSha1, ocrMode })
+    // 上一遍仍有缺文本页时不能复用：否则 MinerU/OCR 永远不会被重新调用，
+    // 队列里那几篇会一直“待 OCR”但既不补页、也不触发任何确认卡。
+    && Number(cachedMeta?.needsOcr) === 0
 
   let extract
   if (reusable) {
