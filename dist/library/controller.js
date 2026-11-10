@@ -561,7 +561,12 @@ export function createLibraryController(options) {
           message: '完成：处理 ' + summary.processed + ' 篇，失败 ' + summary.failed + ' 篇',
         })
       }
-      return { ok: summary.failed === 0, ...summary, supplements, statusUpdated }
+      // 失败时把第一篇失败原因带出去：旧实现只回 ok:false，面板只能显示"未知错误"。
+      const failureText = summary.failed > 0
+        ? '失败 ' + summary.failed + ' 篇：' + (summary.errors || []).slice(0, 3)
+          .map(item => String(item?.docId || '') + ' ' + String(item?.error || '')).join('；')
+        : undefined
+      return { ...summary, ok: summary.failed === 0, error: failureText, supplements, statusUpdated }
     } catch (error) {
       failure = error
       progress.update({ state: 'idle', phase: 'error', message: String(error?.message || error) })

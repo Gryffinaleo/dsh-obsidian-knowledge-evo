@@ -46,7 +46,11 @@ from common import emit, fail, read_jsonl  # noqa: E402
 
 DEFAULT_MODEL = "bge-m3:latest"
 DEFAULT_HOST = "http://127.0.0.1:11434"
-MAX_INPUT_CHARS = 3000
+MAX_INPUT_CHARS = 1500
+# Ollama 的 llama.cpp 物理批大小是 2048 token；3000 字符的表格/LaTeX 分块
+# 能到 2166 token，会被服务端直接拒绝（input too large）。1500 字符留足余量，
+# 仍失败时再降到这个值逐条重试。
+FALLBACK_INPUT_CHARS = 700
 RETRIES = 3
 FLOAT_BYTES = 4
 
@@ -195,14 +199,14 @@ def write_meta(index: str, meta: dict) -> None:
     os.replace(tmp, os.path.join(index, "meta.json"))
 
 
-def embed_text(chunk: dict) -> str:
+def embed_text(chunk: dict, limit: int = MAX_INPUT_CHARS) -> str:
     """The exact string that gets embedded: section heading first, then body."""
     heading = (chunk.get("heading") or "").strip()
     body = (chunk.get("text") or "").strip()
     if not body:
         return ""
     merged = heading + "\n\n" + body if heading else body
-    return merged[:MAX_INPUT_CHARS]
+    return merged[:limit]
 
 
 def run(args) -> dict:
@@ -292,6 +296,7 @@ def run(args) -> dict:
     appended = 0
     patched = 0
     failed = 0
+    ok_ids = set()
     stopped = False
     with open(vec_path, "r+b" if os.path.isfile(vec_path) else "wb") as vec:
         vec.seek(0, os.SEEK_END)
@@ -303,14 +308,22 @@ def run(args) -> dict:
                 print("[embed] 收到停止标记，停在 %d/%d" % (start, len(pending)), file=sys.stderr)
                 break
             batch = pending[start:start + args.batch]
-            texts = [embed_text(c) for c in batch]
+            batch_ok = []
             try:
-                vectors, _ = embed_batch(args.host, args.model, texts)
-            except Exception as exc:  # keep the pass alive; report the loss
-                failed += len(batch)
-                print("[embed] 批次失败 %d..%d: %s" % (start, start + len(batch) - 1, exc), file=sys.stderr)
-                continue
-            for chunk, vector in zip(batch, vectors):
+                vectors, _ = embed_batch(args.host, args.model, [embed_text(c) for c in batch])
+                if len(vectors) != len(batch):
+                    raise RuntimeError("embed 返回条数不符: %d != %d" % (len(vectors), len(batch)))
+                batch_ok = list(zip(batch, vectors))
+            except Exception as exc:  # noqa: BLE001 - fall back to one-by-one
+                print("[embed] 批次失败 %d..%d：%s；逐条降级重试" % (start, start + len(batch) - 1, exc), file=sys.stderr)
+                for chunk in batch:
+                    try:
+                        vectors, _ = embed_batch(args.host, args.model, [embed_text(chunk, FALLBACK_INPUT_CHARS)])
+                        batch_ok.append((chunk, vectors[0]))
+                    except Exception as single:  # noqa: BLE001 - drop only this chunk
+                        failed += 1
+                        print("[embed] 分块放弃 %s：%s" % (chunk.get("id"), single), file=sys.stderr)
+            for chunk, vector in batch_ok:
                 blob = vector.tobytes()
                 if len(blob) != stride:
                     failed += 1
@@ -324,6 +337,8 @@ def run(args) -> dict:
                     vec.seek(0, os.SEEK_END)
                     vec.write(blob)
                     appended += 1
+                if chunk.get("id"):
+                    ok_ids.add(chunk.get("id"))
             vec.flush()
             done = start + len(batch)
             rate = done / max(1e-6, time.time() - started)
@@ -346,14 +361,18 @@ def run(args) -> dict:
 
     # chunks.jsonl is rewritten last: a crash before this leaves the vector tail
     # longer than the row list, which repair() trims on the next run.
-    by_id = {c["id"]: c for c in pending if c.get("id")}
+    # 只写真正拿到向量的分块：失败的块不写 chunks，避免"行数 > 向量数"的错位索引。
+    if pending and not ok_ids:
+        raise RuntimeError("所有分块嵌入失败（%d 块），索引未改动" % len(pending))
+    by_id = {c["id"]: c for c in pending if c.get("id") and c["id"] in ok_ids}
     tmp_rows = os.path.join(index, "chunks.jsonl.tmp")
     with open(tmp_rows, "w", encoding="utf-8", newline="\n") as out:
         for row in rows:
             cid = row.get("id")
             out.write(json.dumps(by_id.get(cid, row), ensure_ascii=False) + "\n")
         for chunk in news:
-            if chunk.get("id") and chunk["id"] not in existing:
+            cid = chunk.get("id")
+            if cid and cid not in existing and cid in ok_ids:
                 out.write(json.dumps(chunk, ensure_ascii=False) + "\n")
     os.replace(tmp_rows, os.path.join(index, "chunks.jsonl"))
 
@@ -384,9 +403,12 @@ def run(args) -> dict:
         "appended": appended,
         "patched": patched,
         "failed": failed,
+        "dropped": failed,
         "seconds": round(time.time() - started, 1),
     })
-    summary["ok"] = failed == 0
+    # 索引与 chunks 已保持一致；failed 只是被放弃的极端分块（逐条降级后仍失败）。
+    # 不能因为个别分块让整篇文档永远重试。
+    summary["ok"] = True
     return summary
 
 
