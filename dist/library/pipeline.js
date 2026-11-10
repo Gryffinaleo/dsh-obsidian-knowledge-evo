@@ -734,13 +734,14 @@ async function extractPagesViaMineru(input) {
   // MinerU 请求了这些页却一页文本都没返回（常见于空白页/纯图表页）：
   // 这不是“文档已 OCR 完”，而是这一轮无法完成，交给用户决定是否改用本地 OCR。
   const missingRequested = requestedPages.filter(page => !byPage.has(page))
-  if (requestedPages.length > 0 && missingRequested.length === requestedPages.length) {
+  if (requestedPages.length > 0 && missingRequested.length > 0) {
     throw new MineruDecisionError({
       kind: 'failed',
-      message: 'MinerU 未返回任何文本（请求 ' + requestedPages.length + ' 页），本篇无法完成 OCR。是否改用本地 OCR 补这些页？',
+      message: 'MinerU 完成后仍有 ' + missingRequested.length + '/' + requestedPages.length
+        + ' 页没有文本（可能空白页/图表页），本篇无法完成 OCR。是否改用本地 OCR 补这些页？',
       docId: doc.docId,
       title: doc.title || '',
-      pagesNeeded: requestedPages.length,
+      pagesNeeded: missingRequested.length,
       pagesRemaining: Math.max(0, quota.remaining - apiPages),
       rawCode: null,
     })
