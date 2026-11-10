@@ -660,6 +660,20 @@ export function createLibraryController(options) {
     }
   }
 
+  /**
+   * 「开始/继续任务」：先补镜像，再补索引，一次点完。
+   *
+   * 启动时不再自动补跑（autoSyncOnStart 默认关），所以关机期间新加的文献
+   * 不会被事件同步；这个入口负责把它们先镜像进来，再继续建索引。
+   * 同步阶段用 index:false，避免 runSync 内部再触发一次索引。
+   */
+  async function runStart(input = {}) {
+    const synced = await runSync({ ...input, index: false })
+    if (!synced || synced.ok === false || synced.stopped === true) return synced
+    const indexed = await runIndex({})
+    return { ...indexed, synced: { total: synced.total, mirrored: synced.mirrored, unchanged: synced.unchanged, skippedNoPdf: synced.skippedNoPdf } }
+  }
+
   async function runSearch(input = {}) {
     const exe = await python()
     return searchIndex({
@@ -686,6 +700,7 @@ export function createLibraryController(options) {
     indexDocs,
     runIndex,
     runSync,
+    runStart,
     runSearch,
     get busy() {
       return slot.busy

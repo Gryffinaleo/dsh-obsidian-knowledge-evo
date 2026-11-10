@@ -31,7 +31,7 @@ ctx.inject(['connection'], c => {
 | 路由 | 请求体 | 返回 `value` |
 |---|---|---|
 | `/api/obsidian-knowledge-evo/state` | `{}` | `Snapshot` |
-| `/api/obsidian-knowledge-evo/act` | `{ action: 'sync' \| 'index' \| 'pause' \| 'resume' \| 'stop' \| 'mineruFallback' \| 'mineruTest', useLocalOcr?: boolean }` | `{ message: string }` |
+| `/api/obsidian-knowledge-evo/act` | `{ action: 'sync' \| 'index' \| 'start' \| 'pause' \| 'resume' \| 'stop' \| 'mineruFallback' \| 'mineruTest', useLocalOcr?: boolean }` | `{ message: string }` |
 | `/api/obsidian-knowledge-evo/settings` | `{ patch: Record<string, unknown> }` | `Settings` |
 | `/api/obsidian-knowledge-evo/models` | `{}` | `{ vision: string[]; embedding: string[] }` |
 

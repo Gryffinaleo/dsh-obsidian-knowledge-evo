@@ -136,6 +136,7 @@
           'act.pause': '暂停自动同步',
           'act.resume': '恢复自动同步',
           'act.stop': '停止当前任务',
+          'act.start': '开始任务',
           'result.ok': '完成',
           'result.failed': '失败',
           'result.stopped': '已停止',
@@ -352,6 +353,7 @@
           'act.pause': 'Pause auto-sync',
           'act.resume': 'Resume auto-sync',
           'act.stop': 'Stop current task',
+          'act.start': 'Start task',
           'result.ok': 'done',
           'result.failed': 'failed',
           'result.stopped': 'stopped',
@@ -1031,16 +1033,11 @@
         var taskActive = hasSnap && (snap.busy === 'index' || snap.busy === 'sync'
           || progState === 'running' || progState === 'waiting-user')
         var syncPaused = hasSnap && snap.state && snap.state.paused === true
-        // 开始/继续 = 一步把该做的都做了：先补镜像，再补索引；都已就绪时做一次增量同步。
+        // 开始/继续 = 一个动作把两件事都做完：先同步补镜像，再继续建索引。
+        // 这样关机期间新加的文献也会被带进来，不需要用户先分别点同步。
         var startTask = function () {
           if (!hasSnap) return
-          var q = snap.queue && typeof snap.queue === 'object' ? snap.queue : {}
-          var mirrorMissing = num(q.mirrorMissing)
-          var remaining = num(q.remainingDocs)
-          // 有索引欠账时先继续索引：镜像缺的那几篇由自动同步处理，否则
-          // "1 篇没有 PDF 的条目"会让开始按钮每次都只跑一遍同步、永远不进索引。
-          var action = remaining > 0 ? 'index' : (mirrorMissing > 0 ? 'sync' : 'sync')
-          runAction(action)
+          runAction('start')
         }
         children.push(h('div', { className: 'oke-actions', key: 'actions' },
           h(Btn, {

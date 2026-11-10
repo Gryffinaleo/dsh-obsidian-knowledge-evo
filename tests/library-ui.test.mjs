@@ -375,8 +375,8 @@ test('Snapshot.queue：没有 PDF 的条目不算待镜像，警告不会永远�
     }
     const snapshot = await buildSnapshot(controller)
     assert.equal(snapshot.queue.mirrorDocs, 340)
-    assert.equal(snapshot.queue.mirrorTotal, 341)
-    // 341 条 Zotero 条目 - 340 篇已镜像 - 1 篇没有 PDF = 0 待镜像
+    // 1 篇没有 PDF 的条目不计入分母：341 条 - 1 无 PDF = 340 可镜像
+    assert.equal(snapshot.queue.mirrorTotal, 340)
     assert.equal(snapshot.queue.mirrorNoPdf, 1)
     assert.equal(snapshot.queue.mirrorMissing, 0)
   } finally {

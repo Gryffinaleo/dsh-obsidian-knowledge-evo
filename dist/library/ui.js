@@ -50,7 +50,7 @@ export const OCR_ADVANCE_WINDOW_MS = 60 * 60 * 1000
 export const ZOTERO_DIAG_TTL_MS = 60000
 const MISSING_SERVICE_SHORT = '未启用 dsh-zotero 的 library 组件（插件管理器 → dsh-zotero → 组件 library）'
 
-const ACTIONS = Object.freeze(['sync', 'index', 'pause', 'resume', 'stop', 'minerufallback', 'minerutest'])
+const ACTIONS = Object.freeze(['sync', 'index', 'start', 'pause', 'resume', 'stop', 'minerufallback', 'minerutest'])
 /** 密钥字段：不参与设置回显。 */
 const SECRET_SETTING_KEYS = Object.freeze(['mineruApiToken'])
 const EMPTY_MODELS = Object.freeze({ vision: Object.freeze([]), embedding: Object.freeze([]) })
@@ -634,17 +634,18 @@ export async function buildSnapshot(controller, options = {}) {
   // 没被 Zotero 条目引用的 PDF（371 个目录 vs 341 条条目），拿 371 当镜像分母
   // 会让「已镜像」永远差几十篇、进度条永远不满。
   const runTotal = toCount(state?.lastRunResult?.total)
-  const mirrorTotal = Math.max(queue.mirrorDocs, runTotal)
+  const rawTotal = Math.max(queue.mirrorDocs, runTotal)
   // Zotero 里确实存在"没有可用 PDF"的条目：它们永远不会被镜像，不能算进
-  // "待镜像"，否则警告永远消不掉、开始按钮也会一直选同步而不肯建索引。
+  // "待镜像"，也不该出现在分母里（否则界面永远显示 344/345，像缺一篇）。
   const skippedNoPdf = toCount(state?.lastRunResult?.skippedNoPdf)
-  const mirrorNoPdf = Math.min(skippedNoPdf, Math.max(0, mirrorTotal - queue.mirrorDocs))
+  const mirrorNoPdf = Math.min(skippedNoPdf, Math.max(0, rawTotal - queue.mirrorDocs))
+  const mirrorTotal = Math.max(queue.mirrorDocs, rawTotal - mirrorNoPdf)
   const queueView = {
     ...queue,
     mirrorTotal,
     mirrorNoPdf,
     mirrorMissing: runTotal > 0
-      ? Math.max(0, mirrorTotal - queue.mirrorDocs - mirrorNoPdf)
+      ? Math.max(0, mirrorTotal - queue.mirrorDocs)
       : queue.mirrorMissing,
   }
   const metrics = readMetrics(libraryDir)
@@ -783,7 +784,9 @@ function recordAction(controller, patch) {
  * 启动时写 `lastAction`，结束时写 `lastActionResult`，客户端轮询 Snapshot 就能看到结果。
  */
 function startTask(controller, kind) {
-  const runner = kind === 'sync' ? controller?.runSync : controller?.runIndex
+  const runner = kind === 'sync'
+    ? controller?.runSync
+    : (kind === 'start' ? controller?.runStart : controller?.runIndex)
   if (typeof runner !== 'function') return false
   // 新任务开始时清掉上一次的结果，避免面板把旧失败当成本次结果。
   recordAction(controller, { lastAction: { action: kind, startedAt: new Date().toISOString() }, lastActionResult: null })
@@ -813,7 +816,7 @@ function startTask(controller, kind) {
 async function handleAct(controller, req) {
   const body = await readRequestBody(req)
   const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : ''
-  if (!ACTIONS.includes(action)) return failEnvelope('bad-request', 'action 必须是 sync|index|pause|resume|stop|mineruFallback|mineruTest')
+  if (!ACTIONS.includes(action)) return failEnvelope('bad-request', 'action 必须是 sync|index|start|pause|resume|stop|mineruFallback|mineruTest')
   const busy = typeof controller?.busy === 'string' ? controller.busy : null
   if (action === 'minerutest') {
     const result = await attemptAsync(() => controller.testMineruToken(), null)
@@ -832,17 +835,16 @@ async function handleAct(controller, req) {
     }
     return okEnvelope({ message: result.message })
   }
-  if (action === 'sync' || action === 'index') {
+  if (action === 'sync' || action === 'index' || action === 'start') {
     if (busy) return okEnvelope({ message: '当前有任务在跑：' + busy })
-    if (action === 'index') {
-      // 跨进程锁：命令行 scripts/build-index.mjs 可能正在跑，别让面板以为已经开始了。
-      const lock = readLock(controller?.libraryDir)
-      if (lock && !isLockStale(lock)) {
-        return okEnvelope({ message: '已有任务在跑（' + describeLock(lock) + '），请稍后再试' })
-      }
+    // 跨进程锁：命令行 scripts/build-index.mjs 可能正在跑，别让面板以为已经开始了。
+    const lock = readLock(controller?.libraryDir)
+    if (lock && !isLockStale(lock)) {
+      return okEnvelope({ message: '已有任务在跑（' + describeLock(lock) + '），请稍后再试' })
     }
     if (!startTask(controller, action)) return failEnvelope('internal', '控制器缺少 ' + action + ' 能力')
-    return okEnvelope({ message: action === 'sync' ? '已开始同步' : '已开始建索引' })
+    const started = action === 'sync' ? '已开始同步' : (action === 'start' ? '已开始：先补齐镜像，再继续建索引' : '已开始建索引')
+    return okEnvelope({ message: started })
   }
   if (action === 'pause') {
     const next = attempt(() => controller.pause(), null)
@@ -875,7 +877,7 @@ async function handleAct(controller, req) {
     }
     return okEnvelope({ message: pending > 0 ? '已恢复自动同步，积压 ' + pending + ' 次变更待处理' : '已恢复自动同步' })
   }
-  return failEnvelope('bad-request', 'action 必须是 sync|index|pause|resume|stop|mineruFallback|mineruTest')
+  return failEnvelope('bad-request', 'action 必须是 sync|index|start|pause|resume|stop|mineruFallback|mineruTest')
 }
 
 /** 读完控制器当前设置（真实 controller 的 settings 是动态读盘，保存后立即是新值）。 */
@@ -952,7 +954,7 @@ function writeUiReadyMarker(controller) {
       at: new Date().toISOString(),
       routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
       pid: process.pid,
-      build: '2.2.5-ui',
+      build: '2.2.6-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由
