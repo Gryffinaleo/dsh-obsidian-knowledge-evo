@@ -28,7 +28,7 @@ import {
   stemName,
   supplementaryPath,
 } from './naming.js'
-import { MIN_TEXT_CHARS, ensureRuntime, runJson, runtimePaths, scriptPath } from './pipeline.js'
+import { ensureRuntime, runJson, runtimePaths, scriptPath } from './pipeline.js'
 import { mergeStatusBlock, renderIndexStatus } from './note-status.js'
 import { pdfInStorage, refKey, storageFiles } from './zotero.js'
 
@@ -254,16 +254,42 @@ export function pagesToSpec(pages) {
  * 扫描书里的整页等值线图/曲线图/相图往往 OCR 不出一行字，正好是这些页；
  * 只对它们整页裁图，成本是单篇几秒，不会像版面模型那样把整本书扫一遍。
  */
+/**
+ * 图版页候选：页缓存里"几乎没有正文"、且不是已判定空白页的页。
+ *
+ * 不能只挑"一个字都没有"的页：扫描书里的整页等值线图常常在页眉/图例处
+ * 留下二三十个字（如"第 5 章 雷达噪声与干扰环境 · 343"），只按 0 字筛会漏掉。
+ * 阈值放宽到 200 字，再由 figures.py 用"页面里有没有图片"二次确认，避免把
+ * 只有标题的章节页也裁成图。
+ */
+export const FIGURE_PAGE_MAX_CHARS = 200
+
 export function figurePageCandidates(rows) {
   const out = []
   for (const row of Array.isArray(rows) ? rows : []) {
     const page = Number(row?.page)
     if (!Number.isInteger(page) || page <= 0) continue
     if (String(row?.source || '') === 'blank') continue
-    if (String(row?.text ?? '').trim().length >= MIN_TEXT_CHARS) continue
+    if (String(row?.text ?? '').trim().length >= FIGURE_PAGE_MAX_CHARS) continue
     out.push(page)
   }
   return [...new Set(out)].sort((a, b) => a - b)
+}
+
+/**
+ * 从页缓存的文本里取图版页的图注（「图 5.13 大气无线电噪声世界分布图…」）。
+ * 没有图注就返回空串：宁可空着，也不编造。
+ */
+export function figurePageCaption(rows, page) {
+  const target = Number(page)
+  const row = (Array.isArray(rows) ? rows : []).find(item => Number(item?.page) === target)
+  const text = String(row?.text ?? '')
+  const lines = text.split(/\n+/).map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean)
+  for (const line of lines) {
+    if (/^(图|表)\s*[\d一二三四五六七八九十]+/.test(line)) return line.slice(0, 160)
+  }
+  const inline = /(图|表)\s*[\d一二三四五六七八九十]+[^。；;]{0,80}/.exec(text)
+  return inline ? inline[0].replace(/\s+/g, ' ').trim().slice(0, 160) : ''
 }
 
 /** 读 pages/<docId>.jsonl（索引阶段的页缓存）；没有就返回 []。 */
@@ -420,10 +446,12 @@ export async function mirrorItem(input) {
         outDirAbs,
       ), { timeoutMs: 30 * 60 * 1000 })
       figures = (result.figures ?? []).map(toFigure)
-      // 图版页：OCR 没有正文的页（整页等值线图/曲线图/相图），整页裁成一张图。
+      // 图版页：OCR 几乎没有正文的页（整页等值线图/曲线图/相图），整页裁成一张图。
       // 只处理这些页，成本单篇几秒；扫全本跑版面模型要几十分钟，默认不做。
       try {
-        const candidates = figurePageCandidates(readPageCacheRows(vault, docId))
+        const pageRows = readPageCacheRows(vault, docId)
+        const candidates = figurePageCandidates(pageRows)
+        const captionOf = page => figurePageCaption(pageRows, page)
         if (candidates.length) {
           const pageResult = await runJson(pythonExe, scriptPath('figures.py'), figureCommand(
             settings,
@@ -434,6 +462,9 @@ export async function mirrorItem(input) {
           const seen = new Set(figures.map(item => item.rel))
           for (const figure of pageResult.figures ?? []) {
             const row = toFigure(figure)
+            // 图版页的图注在页缓存里（OCR/MinerU 抽出的那行「图 5.13 …」），
+            // 拿它当 caption，笔记里就能直接看出这张图是什么。
+            row.caption = captionOf(row.page)
             if (!seen.has(row.rel)) {
               seen.add(row.rel)
               figures.push(row)

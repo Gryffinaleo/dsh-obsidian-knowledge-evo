@@ -244,6 +244,14 @@ def _page_figure(page, out_dir, page_no, dpi):
     从渲染页裁出来天然就是完整一张。做法是 72dpi 灰度探针统计每行/每列的
     墨迹，去掉页眉页脚那种细窄条带，再按剩余内容的包围盒裁剪。
     """
+    # 二次确认：页面里没有图片、文字又不止零星几个字 → 多半是章节标题页/正文页，
+    # 不是图版页，裁出来只会是一堆字。扫描书的图版页一定有整页位图。
+    try:
+        if not page.get_images(full=True) and len((page.get_text("text") or "").strip()) >= 20:
+            return []
+    except Exception:
+        # 读不到图片信息时不拦，交给后面的墨迹判断
+        pass
     try:
         probe = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
     except Exception as exc:  # pragma: no cover

@@ -8,6 +8,7 @@ import {
   MANAGED_END,
   authorsOf,
   figureCommand,
+  figurePageCaption,
   figurePageCandidates,
   managedSection,
   mergeManaged,
@@ -172,9 +173,11 @@ test('图版页：只挑 OCR 无正文的页，页面区间压缩给 figures.py'
   assert.equal(pagesToSpec([359, 377, 380, 381, 382]), '359,377,380-382')
   assert.equal(pagesToSpec([]), '')
   assert.equal(pagesToSpec([5, 3, 5, 0, -1]), '3,5')
+  // 扫描书的图版页常带页眉/图例的二三十个字，阈值放宽到 200 字才不会漏。
+  const body = '正文'.repeat(120)
   const rows = [
-    { page: 1, text: '正文正文正文正文正文正文', source: 'text' },
-    { page: 359, text: '', source: 'ocr' },
+    { page: 1, text: body, source: 'text' },
+    { page: 359, text: '第 5 章 雷达噪声与干扰环境 · 343 書', source: 'mineru' },
     { page: 360, text: '', source: 'blank' },
     { page: 361, text: '短', source: 'ocr' },
   ]
@@ -187,6 +190,14 @@ test('图版页：只挑 OCR 无正文的页，页面区间压缩给 figures.py'
   assert.ok(cmd.includes('--figure-pages'))
   // 普通抽图不能带这两个参数：否则会把整本 PDF 当成图版页整页裁图。
   assert.ok(!figureCommand({ ocrDpi: 150 }, 'a.pdf', 'out').includes('--figure-pages'))
+  // 图版页的图注从页缓存取，取不到就留空（绝不编造）。
+  const pages = [
+    { page: 360, text: '○ 344 ○ 雷达环境与电波传播特性\n\n图 5.13 大气无线电噪声世界分布图(春节,00~04LT)' },
+    { page: 361, text: '普通正文，没有图注' },
+  ]
+  assert.equal(figurePageCaption(pages, 360), '图 5.13 大气无线电噪声世界分布图(春节,00~04LT)')
+  assert.equal(figurePageCaption(pages, 361), '')
+  assert.equal(figurePageCaption(pages, 999), '')
 })
 
 /** 假 Zotero reader：一次返回全部条目，itemDetail 原样回 ref。 */
