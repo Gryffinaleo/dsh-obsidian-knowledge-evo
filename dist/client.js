@@ -68,7 +68,7 @@
           'queue.notIndexedValue': '{n} 篇',
           'queue.eta': 'OCR 预计剩余',
           'queue.mirrorOk': '02Literature 已镜像 {n} / 共 {total} 篇',
-          'queue.mirrorNoPdf': '{n} 篇条目没有可用 PDF，已跳过镜像（不是待办）',
+          'queue.mirrorNoPdf': '{n} 篇条目没有可用 PDF，已跳过镜像',
           'queue.mirrorMissing': '02Literature 还没有笔记：{n} 篇待镜像 —— 点『开始/继续任务』后逐篇出现',
           'queue.totalLine': '全库 {total} 篇 · 已索引 {indexed}/{total} 篇 · 已镜像 {mirror}/{mirrorTotal} 篇',
           'ocr.title': 'OCR 进度',

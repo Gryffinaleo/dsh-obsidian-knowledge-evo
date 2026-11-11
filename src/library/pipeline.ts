@@ -440,6 +440,12 @@ export const MIN_TEXT_CHARS = 10
 export const MINERU_CACHE_DIR = 'mineru-cache'
 /** 缺文本页的墨迹占比低于它 → 判定为空白页（扫描书的章节隔页/装订背面）。 */
 export const BLANK_INK_RATIO = 0.01
+/**
+ * MinerU 只差这么几页时不再弹气泡问用户，直接自动用本地 OCR 补这几页。
+ * 扫描书里的整页图版/图谱常常 OCR 不出文本，为 1~3 页打断用户、来回点气泡
+ * 不值得；超过阈值说明是整段正文没解析出来，才让用户决定整篇改走本地 OCR。
+ */
+export const MINERU_AUTO_LOCAL_PAGES = 20
 
 /**
  * 本地 OCR 兜底前，把"已有页文本"整理成一份临时 JSONL：
@@ -459,8 +465,13 @@ function buildMergedExistingPages(pagesFile, runtime, sha1, docId) {
           const row = JSON.parse(text)
           const page = Number(row?.page)
           const body = String(row?.text ?? '').trim()
-          if (Number.isInteger(page) && page > 0 && body.length >= MIN_TEXT_CHARS) {
+          if (!Number.isInteger(page) || page <= 0) continue
+          if (body.length >= MIN_TEXT_CHARS) {
             rows.set(page, { page, text: body, source: row.source || 'ocr' })
+          } else if (String(row?.source || '') === 'blank') {
+            // "这页没有可提取文本"的结论也要带上：否则整页图版/隔页会被
+            // 每一轮当成缺文本页重新 OCR，面板一直报"OCR 失败"。
+            rows.set(page, { page, text: '', source: 'blank' })
           }
         } catch {
           // 坏行跳过
@@ -541,8 +552,7 @@ export class MineruDecisionError extends Error {
   }
 }
 
-/** OCR 后端解析：显式配置 > 运行期覆盖（本次任务临时切 Ollama）> 自动。 */
-export function resolveOcrProvider(settings = {}, override = null) {
+/** OCR 后端解析：显式配置 > 运行期覆盖（本次任务临时切 Ollama）> 自动。 */export function resolveOcrProvider(settings = {}, override = null) {
   const forced = String(override || settings.ocrProviderOverride || '').trim()
   if (forced === 'ollama' || forced === 'mineru') return forced
   const configured = String(settings.ocrProvider || 'auto').trim()
@@ -629,6 +639,41 @@ async function splitPdfRange(pythonExe, source, out, range, onProgress) {
 }
 
 /**
+ * 跑一遍本地 OCR 提取（`doc_extract.py --ocr-cache`）。
+ *
+ * `existingPages` 非空时，已有文本的页直接复用，只 OCR 仍缺文本的页：
+ * MinerU 失败转本地 OCR、以及 MinerU 只差几页时的自动兜底都走这里。
+ */
+async function runLocalExtraction(input) {
+  const { doc, settings, runtime, pythonExe, pagesFile, existingPages, report, stopFile } = input
+  report('extract')
+  const pageTimeoutSeconds = Math.max(0, Math.round(Number(settings.ocrTimeoutMs ?? 0) / 1000))
+  return runJson(pythonExe, scriptPath('doc_extract.py'), [
+    '--pdf', doc.pdfPath,
+    '--doc-id', doc.docId,
+    '--out', pagesFile,
+    '--ocr-cache', runtime.ocr,
+    '--ocr-model', settings.ocrModel,
+    '--host', settings.ollamaBaseUrl,
+    '--dpi', String(settings.ocrDpi ?? 150),
+    '--timeout', String(pageTimeoutSeconds),
+    '--stop-file', stopFile,
+    ...(existingPages ? ['--existing', existingPages] : []),
+    ...(settings.ocrEnabled === false ? ['--no-ocr'] : []),
+  ], {
+    // 整篇不设硬性总超时（一本扫描书可能要跑很久），只靠"多久没输出"判定卡死。
+    timeoutMs: 0,
+    idleTimeoutMs: Number(settings.ocrStallTimeoutMs) > 0 ? Number(settings.ocrStallTimeoutMs) : 0,
+    onProgress: event => {
+      if (!event || typeof event !== 'object') return
+      const phase = event.kind === 'doc' ? 'extract:doc' : event.kind === 'page' ? 'extract:page' : 'extract:progress'
+      const { kind, ...rest } = event
+      report(phase, rest)
+    },
+  })
+}
+
+/**
  * MinerU 分支：本地文本层先跑一遍（`--no-ocr`），只把缺文本页段交给 MinerU，
  * 再按页码合并回 pages JSONL。
  *
@@ -658,9 +703,45 @@ async function extractPagesViaMineru(input) {
   if (local?.stopped === true) return { stopped: true, processed: local.processed ?? 0, pages: local.pages ?? 0 }
 
   const rows = readJsonlFile(localPagesFile)
+  // 上一轮已经判定"没有可提取文本"的页：整页图版、图谱、隔页。它们不该再交给
+  // MinerU 请求（省额度），也不该再计入 needsOcr（否则队列永远消不掉）。
+  // 上一轮本地 OCR 已经补出文本的页同理——不能再向 MinerU 要一遍。
+  const knownBlank = new Set()
+  const previousTexts = new Map()
+  if (existsSync(pagesFile)) {
+    for (const row of readJsonlFile(pagesFile)) {
+      const page = Number(row?.page)
+      if (!Number.isInteger(page) || page <= 0) continue
+      if (String(row?.source || '') === 'blank') {
+        knownBlank.add(page)
+        continue
+      }
+      const body = String(row?.text ?? '').trim()
+      if (body.length >= MIN_TEXT_CHARS) previousTexts.set(page, body)
+    }
+  }
   const lowPages = rows
-    .filter(row => String(row.text ?? '').trim().length < MIN_TEXT_CHARS)
+    .filter(row => {
+      const page = Number(row.page)
+      if (knownBlank.has(page)) return false
+      if (String(row.text ?? '').trim().length >= MIN_TEXT_CHARS) return false
+      return !previousTexts.has(page)
+    })
     .map(row => Number(row.page))
+  // 把"本地文本层 + 已有页文本 + 空白结论"合成最终页 JSONL，避免重跑时把
+  // 上一轮已经 OCR 出来的页冲掉。
+  const mergedRows = () => rows.map(row => {
+    const page = Number(row.page)
+    if (knownBlank.has(page)) return { ...row, text: '', source: 'blank', blank: true, chars: 0 }
+    const previous = previousTexts.get(page)
+    if (previous) return { ...row, text: previous, source: 'ocr', chars: previous.length }
+    const body = String(row.text ?? '')
+    return { ...row, text: body, chars: body.length }
+  })
+  const writeMergedPages = () => {
+    const merged = mergedRows()
+    writeFileSync(pagesFile, merged.map(row => JSON.stringify(row)).join('\n') + (merged.length ? '\n' : ''), 'utf8')
+  }
   // ocr-pages：只请求缺文本页，省额度；whole-document：整篇请求（页码 1..总页数）。
   const totalPageCount = Number(local?.totalPages) || rows.length
   const requestedPages = settings.mineruScope === 'whole-document'
@@ -686,9 +767,9 @@ async function extractPagesViaMineru(input) {
   }
   // 没有缺文本页：MinerU 一次都不用调。
   if (ranges.length === 0) {
-    writeFileSync(pagesFile, rows.map(row => JSON.stringify(row)).join('\n') + (rows.length ? '\n' : ''), 'utf8')
+    writeMergedPages()
     let textPages = 0
-    for (const row of rows) if (String(row.text ?? '').trim().length >= MIN_TEXT_CHARS) textPages += 1
+    for (const row of mergedRows()) if (String(row.text ?? '').trim().length >= MIN_TEXT_CHARS) textPages += 1
     return { extract: { ...baseExtract, textPages, needsOcr: 0 } }
   }
 
@@ -820,7 +901,7 @@ async function extractPagesViaMineru(input) {
   // 空白页（扫描书的章节隔页/装订背面）本地 OCR 也只会得到空文本，不该反复问用户；
   // 只有确实有墨迹的页才需要拿本地 OCR 再试一次。
   const missingRequested = requestedPages.filter(page => !byPage.has(page))
-  const blankPages = new Set()
+  const blankPages = new Set(knownBlank)
   let contentMissing = missingRequested
   if (missingRequested.length > 0) {
     const ink = await pageInkRatios(pythonExe, doc.pdfPath, missingRequested)
@@ -830,7 +911,49 @@ async function extractPagesViaMineru(input) {
     }
     contentMissing = missingRequested.filter(page => !blankPages.has(page))
   }
+  const merged = rows.map(row => {
+    const page = Number(row.page)
+    if (blankPages.has(page)) {
+      // 真空白页：不产生 chunks，也不算 needsOcr；下次直接复用提取结果。
+      return { ...row, text: '', source: 'blank', blank: true, chars: 0 }
+    }
+    const mineruText = byPage.get(page) || previousTexts.get(page)
+    if (mineruText) {
+      ocrPages += 1
+      chars += mineruText.length
+      return { ...row, text: mineruText, source: 'mineru', chars: mineruText.length }
+    }
+    const text = String(row.text ?? '')
+    chars += text.length
+    if (text.trim().length >= MIN_TEXT_CHARS) textPages += 1
+    else needsOcr += 1
+    return row
+  })
+  // 先把已有结果落盘：即使接下来要打断用户或自动兜底，已解析出的页文本和
+  // "空白页"结论也保留，下一轮既不会重新请求 MinerU，也不会重新 OCR。
+  writeFileSync(pagesFile, merged.map(row => JSON.stringify(row)).join('\n') + (merged.length ? '\n' : ''), 'utf8')
+
   if (contentMissing.length > 0) {
+    // 只有几页补不出文本（扫描书里的整页图版、图谱、隔页）：自动用本地 OCR
+    // 补这几页，不再让用户为了 1~3 页反复点气泡。只有整段正文没解析出来
+    // （页数超过阈值）才问用户要不要整篇改用本地 OCR。
+    if (contentMissing.length <= MINERU_AUTO_LOCAL_PAGES) {
+      report('mineru:fallback', { pages: contentMissing.length, missingPages: contentMissing.slice(0, 50) })
+      const existing = buildMergedExistingPages(pagesFile, runtime, stamp.pdfSha1, doc.docId)
+      const local = await runLocalExtraction({
+        doc, settings, runtime, pythonExe, pagesFile, existingPages: existing, report, stopFile,
+      })
+      if (local?.stopped === true) return { stopped: true, processed: local.processed ?? 0, pages: local.pages ?? 0 }
+      return {
+        extract: {
+          ...baseExtract,
+          ...local,
+          mineruPages: apiPages,
+          mineruChunks: ranges.length,
+          mineruCacheHits: cacheHits,
+        },
+      }
+    }
     const blankNote = blankPages.size > 0 ? '（另有 ' + blankPages.size + ' 页空白页已自动标记，无需 OCR）' : ''
     throw new MineruDecisionError({
       kind: 'failed',
@@ -845,25 +968,6 @@ async function extractPagesViaMineru(input) {
       rawCode: null,
     })
   }
-  const merged = rows.map(row => {
-    const page = Number(row.page)
-    if (blankPages.has(page)) {
-      // 真空白页：不产生 chunks，也不算 needsOcr；下次直接复用提取结果。
-      return { ...row, text: '', source: 'blank', blank: true, chars: 0 }
-    }
-    const mineruText = byPage.get(page)
-    if (mineruText) {
-      ocrPages += 1
-      chars += mineruText.length
-      return { ...row, text: mineruText, source: 'mineru', chars: mineruText.length }
-    }
-    const text = String(row.text ?? '')
-    chars += text.length
-    if (text.trim().length >= MIN_TEXT_CHARS) textPages += 1
-    else needsOcr += 1
-    return row
-  })
-  writeFileSync(pagesFile, merged.map(row => JSON.stringify(row)).join('\n') + (merged.length ? '\n' : ''), 'utf8')
   report('mineru:merge', { pages: merged.length, mineruPages: ocrPages, needsOcr })
   return {
     extract: {
@@ -931,8 +1035,6 @@ export async function indexDocument(input) {
       ocrMode,
     }, null, 2), 'utf8')
   } else {
-    report('extract')
-    const pageTimeoutSeconds = Math.max(0, Math.round(Number(settings.ocrTimeoutMs ?? 0) / 1000))
     // MinerU 失败后用户选择本地 OCR：复用已有页文本（MinerU 已完成的页），
     // 只对仍缺文本的页跑本地 OCR，避免把整本书重 OCR。
     const fallbackFromMineru = /^mineru:/.test(String(cachedMeta?.ocrMode || ''))
@@ -941,29 +1043,7 @@ export async function indexDocument(input) {
     const existingPages = fallbackFromMineru
       ? buildMergedExistingPages(pagesFile, runtime, cachedMeta?.pdfSha1, doc.docId)
       : ''
-    extract = await runJson(pythonExe, scriptPath('doc_extract.py'), [
-      '--pdf', doc.pdfPath,
-      '--doc-id', doc.docId,
-      '--out', pagesFile,
-      '--ocr-cache', runtime.ocr,
-      '--ocr-model', settings.ocrModel,
-      '--host', settings.ollamaBaseUrl,
-      '--dpi', String(settings.ocrDpi ?? 150),
-      '--timeout', String(pageTimeoutSeconds),
-      '--stop-file', stopFile,
-      ...(existingPages ? ['--existing', existingPages] : []),
-      ...(settings.ocrEnabled === false ? ['--no-ocr'] : []),
-    ], {
-      // 整篇不设硬性总超时（一本扫描书可能要跑很久），只靠"多久没输出"判定卡死。
-      timeoutMs: 0,
-      idleTimeoutMs: Number(settings.ocrStallTimeoutMs) > 0 ? Number(settings.ocrStallTimeoutMs) : 0,
-      onProgress: event => {
-        if (!event || typeof event !== 'object') return
-        const phase = event.kind === 'doc' ? 'extract:doc' : event.kind === 'page' ? 'extract:page' : 'extract:progress'
-        const { kind, ...rest } = event
-        report(phase, rest)
-      },
-    })
+    extract = await runLocalExtraction({ doc, settings, runtime, pythonExe, pagesFile, existingPages, report, stopFile })
     if (extract?.stopped === true) {
       // 不写 pages meta：下次运行 must 重新抽这一篇。页 JSONL 与 OCR 缓存保留，
       // 重跑时文本页秒过、已 OCR 的页命中缓存。
@@ -1098,6 +1178,16 @@ export function needsIndexWork(doc, previous, settings = {}) {
  */
 export async function buildIndex(input) {
   const { docs, settings, runtime, baseDir, pythonExe, onProgress, shouldStop, force = false, limit = 0, ocrProviderOverride = null, onDocIndexed = null } = input
+  // 覆盖可以是字符串（整轮）或 {provider, docId}（只对某一篇）。单篇解析失败时
+  // 用户点的"是"只该补那一篇，不能让后面整本扫描书都改走本地 OCR。
+  const override = ocrProviderOverride && typeof ocrProviderOverride === 'object'
+    ? { provider: String(ocrProviderOverride.provider || ''), docId: String(ocrProviderOverride.docId || '') }
+    : (ocrProviderOverride ? { provider: String(ocrProviderOverride), docId: '' } : null)
+  const overrideForDoc = doc => {
+    if (!override || !override.provider) return null
+    if (override.docId && override.docId !== doc.docId) return null
+    return override.provider
+  }
   const started = Date.now()
   const previous = new Map(readDocs(baseDir).map(item => [item.docId, item]))
   // 先排序再截断：limit 的语义是"本轮最多处理几篇"，应当落在待办优先顺序上，
@@ -1155,7 +1245,7 @@ export async function buildIndex(input) {
         force,
         previous: before,
         shouldStop,
-        ocrProviderOverride,
+        ocrProviderOverride: overrideForDoc(doc),
         // 把"第几篇/共几篇/标题"与待办位置都附到每个进度事件上，面板才能同时显示
         // "本轮扫到第 i/n 篇"和"待办做到第 j/m 篇"。
         onProgress: event => {

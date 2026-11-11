@@ -144,6 +144,7 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
     needs_ocr = 0
     failed = 0
     given_up = 0
+    blank_pages = 0
     failed_pages = []
     stopped = False
     for page_no in range(1, limit + 1):
@@ -158,6 +159,17 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
         # 只对本页仍缺文本的部分跑本地 OCR——不是把整本书重 OCR 一遍。
         previous = existing_rows.get(page_no) if existing_rows else None
         previous_text = str((previous or {}).get("text") or "").strip()
+        # 上一轮已经判定"没有可提取文本"的页（整页图版/空白页）：直接复用结论，
+        # 不再花十几秒重 OCR。旧版把这些页当失败页无限重试，面板就永远显示
+        # "OCR 失败 N 页"，队列也永远消不掉。
+        if previous and str(previous.get("source") or "") == "blank":
+            blank_pages += 1
+            rows.append({"page": page_no, "text": "", "source": "blank", "chars": 0})
+            if page_no % 25 == 0 or page_no == limit:
+                progress({"kind": "page", "page": page_no, "pages": limit, "ocr": False,
+                          "cached": True, "failed": False, "ocrDone": ocr_pages,
+                          "ocrFailed": failed, "ocrSkipped": given_up + blank_pages, "elapsed": 0})
+            continue
         if len(previous_text) >= min_text_chars:
             previous_source = previous.get("source") or "ocr"
             rows.append({"page": page_no, "text": previous_text, "source": previous_source, "chars": len(previous_text)})
@@ -189,41 +201,50 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
                 ocr_pages += 1
                 remove_file(fail_path)
             else:
-                attempts = read_attempts(fail_path) + 1
-                page_started = time.time()
-                try:
-                    pix = page.get_pixmap(dpi=dpi)
-                    raw, _, _ = ocr_mod.ocr_page(host, model, pix.tobytes("png"), prompt, num_ctx, timeout)
-                except Exception as exc:  # noqa: BLE001 - one bad page must not kill the document
-                    failed += 1
-                    page_ocr_failed = True
-                    failed_pages.append(page_no)
-                    write_failure(fail_path, page_no, attempts, str(exc))
-                    print("[extract] p%d OCR 失败（第 %d 次）: %s" % (page_no, attempts, exc), file=sys.stderr)
-                    raw = ""
-                page_seconds = round(time.time() - page_started, 1)
-                text = (raw or "").strip()
-                if text:
-                    os.makedirs(ocr_cache, exist_ok=True)
-                    with open(cache_path, "w", encoding="utf-8", newline="\n") as fh:
-                        fh.write(raw)
-                    remove_file(fail_path)
-                    body = text
-                    ocr_pages += 1
-                else:
+                attempts_so_far = read_attempts(fail_path)
+                if attempts_so_far >= MAX_OCR_ATTEMPTS:
+                    # 已经试满次数仍然没有文本：按"无文本页"处理，别再白花十几秒重 OCR。
                     body = ""
-                    if not page_ocr_failed:
-                        # 空回答同样算失败：否则会被当成"已 OCR"的空白页。
-                        failed += 1
-                        page_ocr_failed = True
-                        failed_pages.append(page_no)
-                        write_failure(fail_path, page_no, attempts, "OCR 返回空文本")
-                if page_ocr_failed:
-                    if attempts >= MAX_OCR_ATTEMPTS:
-                        given_up += 1
-                        count_needed = False
+                    source = "blank"
+                    blank_pages += 1
+                    given_up += 1
+                    count_needed = False
+                else:
+                    attempts = attempts_so_far + 1
+                    page_started = time.time()
+                    ocr_error = ""
+                    try:
+                        pix = page.get_pixmap(dpi=dpi)
+                        raw, _, _ = ocr_mod.ocr_page(host, model, pix.tobytes("png"), prompt, num_ctx, timeout)
+                    except Exception as exc:  # noqa: BLE001 - one bad page must not kill the document
+                        ocr_error = str(exc)
+                        print("[extract] p%d OCR 失败（第 %d 次）: %s" % (page_no, attempts, exc), file=sys.stderr)
+                        raw = ""
+                    page_seconds = round(time.time() - page_started, 1)
+                    text = (raw or "").strip()
+                    if text:
+                        os.makedirs(ocr_cache, exist_ok=True)
+                        with open(cache_path, "w", encoding="utf-8", newline="\n") as fh:
+                            fh.write(raw)
+                        remove_file(fail_path)
+                        body = text
+                        ocr_pages += 1
                     else:
-                        count_needed = True
+                        body = ""
+                        write_failure(fail_path, page_no, attempts, ocr_error or "OCR 返回空文本")
+                        if attempts >= MAX_OCR_ATTEMPTS:
+                            # 试满次数仍然没有文本：判定为"无文本页"（扫描书里的整页
+                            # 图版、图谱、隔页）。它不该再计入 needsOcr/失败页，否则
+                            # 面板永远显示"OCR 失败 N 页"、队列永远消不掉。
+                            source = "blank"
+                            blank_pages += 1
+                            given_up += 1
+                            count_needed = False
+                        else:
+                            failed += 1
+                            page_ocr_failed = True
+                            failed_pages.append(page_no)
+                            count_needed = True
         elif low_text:
             # OCR 关着：这一页缺文本，下次补 OCR 必须重新选中这篇。
             count_needed = True
@@ -260,6 +281,7 @@ def run(pdf, doc_id, out, ocr_cache, model, host, dpi, num_ctx, prompt, timeout,
         "ocrCached": cached_pages,
         "ocrFailed": failed,
         "ocrSkipped": given_up,
+        "blankPages": blank_pages,
         "failedPages": failed_pages[:50],
         "chars": sum(row["chars"] for row in rows),
         "seconds": round(time.time() - started, 1),
@@ -295,7 +317,9 @@ def main(argv: list[str]) -> int:
                     continue
                 row = json.loads(line)
                 page_no = int(row.get("page") or 0)
-                if page_no > 0 and str(row.get("text") or "").strip():
+                # 空文本行也要留下：source="blank" 是"这页没有可提取文本"的结论，
+                # 丢掉它会让整页图版/隔页每一轮都被重新 OCR。
+                if page_no > 0 and (str(row.get("text") or "").strip() or str(row.get("source") or "") == "blank"):
                     existing_rows[page_no] = row
         except Exception:  # noqa: BLE001 - 读不到旧页文件就当没有
             existing_rows = {}

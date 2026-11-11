@@ -22,6 +22,8 @@ import {
   writeUsage,
 } from '../dist/library/mineru-quota.js'
 import {
+  BLANK_INK_RATIO,
+  MINERU_AUTO_LOCAL_PAGES,
   MineruDecisionError,
   groupPageRanges,
   resolveOcrProvider,
@@ -308,6 +310,13 @@ test('MinerU 决策错误：携带页数与剩余额度，交给面板气泡', (
   assert.match(error.message, /确认/)
 })
 
+test('小批量缺页自动兜底：阈值与空白页墨迹阈值是明确常量', () => {
+  // 扫描书里整页图版/图谱 MinerU 常拿不到文本；只有 1~20 页时自动用本地 OCR 补，
+  // 不再弹气泡打断用户（超过阈值才让用户决定整篇改走本地 OCR）。
+  assert.equal(MINERU_AUTO_LOCAL_PAGES, 20)
+  assert.equal(BLANK_INK_RATIO, 0.01)
+})
+
 test('设置：Token 只存覆盖文件、视图不回显明文、可清除', () => {
   const lib = tempDir('settings')
   try {
@@ -362,6 +371,16 @@ test('控制器：回答 MinerU 决策——选否则暂停自动同步并清空
     // 选"是"要落盘一份"本次改用本地 OCR"：面板重启/别的任务正在跑时也能认领，
     // 否则用户点了"是"却什么都没发生（旧版就是这样卡住的）。
     assert.equal(readState(libraryDir).ocrOverride.provider, 'ollama')
+    // Token/额度问题整轮改走本地 OCR；解析失败只补出问题的那一篇。
+    assert.equal(readState(libraryDir).ocrOverride.docId || '', '')
+
+    updateState(libraryDir, {
+      pendingDecision: { kind: 'failed', message: '仍有 1 页没有文本', docId: 'SCAN0002', at: new Date().toISOString() },
+      paused: false,
+    })
+    const failed = controller.respondToMineruDecision(true)
+    assert.equal(failed.action, 'continue')
+    assert.equal(readState(libraryDir).ocrOverride.docId, 'SCAN0002')
   } finally {
     rmSync(vault, { recursive: true, force: true })
   }

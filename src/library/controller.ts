@@ -98,16 +98,19 @@ export function createLibraryController(options) {
    * 内存变量只覆盖"进程里已经排好队的那次运行"；如果用户在别的任务还在跑的
    * 时候确认气泡，等那个任务走到建索引那一步时内存变量可能已经清掉了，所以
    * 还要落盘一份，由 `runIndex` 在真正开始时读取、用完后清掉。
+   *
+   * `docId` 非空时只对那一篇生效：MinerU 单篇解析失败时用户点"是"是为了补这
+   * 一篇的几页，不该让后面整本扫描书都改走本地 OCR（一本 972 页的书会多跑 5 小时）。
    */
   function currentOcrOverride() {
     if (ocrProviderOverride) return ocrProviderOverride
     const persisted = readState(libraryDir).ocrOverride
-    if (!persisted || persisted.provider !== 'ollama') return ''
+    if (!persisted || persisted.provider !== 'ollama') return null
     // 落盘覆盖只作短期续跑用：超过 10 分钟还没新的建索引任务认领，就当它过期，
     // 免得很久以后用户手动开始任务时莫名其妙全走本地 OCR。
     const at = Date.parse(String(persisted.at || ''))
-    if (!Number.isFinite(at) || Date.now() - at > 10 * 60 * 1000) return ''
-    return 'ollama'
+    if (!Number.isFinite(at) || Date.now() - at > 10 * 60 * 1000) return null
+    return { provider: 'ollama', docId: persisted.docId ? String(persisted.docId) : '' }
   }
 
   function clearOcrOverride() {
@@ -235,10 +238,14 @@ export function createLibraryController(options) {
     const kind = String(current.kind || '')
     clearPendingDecision()
     if (useLocalOcr === true) {
-      ocrProviderOverride = 'ollama'
+      // 解析失败只补出问题的那一篇；额度/Token 问题才整轮改走本地 OCR。
+      const overrideDocId = kind === 'failed' ? String(current.docId || '') : ''
+      ocrProviderOverride = { provider: 'ollama', docId: overrideDocId }
       // 落盘一份：用户可能在别的任务还在跑时确认，等它走到建索引那一步再读。
       try {
-        updateState(libraryDir, { ocrOverride: { provider: 'ollama', at: new Date().toISOString() } })
+        updateState(libraryDir, {
+          ocrOverride: { provider: 'ollama', docId: overrideDocId, at: new Date().toISOString() },
+        })
       } catch {
         // 写不进状态时仍靠内存变量，本次运行照样生效
       }
@@ -266,7 +273,7 @@ export function createLibraryController(options) {
   /** 面板/工具用的 MinerU 状态：后端、Token 是否配置、今日额度、待决策。 */
   function mineruStatus() {
     const settings = currentSettings()
-    const provider = resolveOcrProvider(settings, ocrProviderOverride)
+    const provider = resolveOcrProvider(settings, ocrProviderOverride ? ocrProviderOverride.provider : null)
     const quota = quotaView(libraryDir, settings.mineruDailyPageLimit)
     const pending = pendingDecision()
     const expiry = tokenExpiryView(settings.mineruApiToken, settings.mineruTokenSetAt)
