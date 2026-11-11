@@ -28,7 +28,7 @@ import {
   stemName,
   supplementaryPath,
 } from './naming.js'
-import { ensureRuntime, runJson, runtimePaths, scriptPath } from './pipeline.js'
+import { MIN_TEXT_CHARS, ensureRuntime, runJson, runtimePaths, scriptPath } from './pipeline.js'
 import { mergeStatusBlock, renderIndexStatus } from './note-status.js'
 import { pdfInStorage, refKey, storageFiles } from './zotero.js'
 
@@ -103,7 +103,10 @@ export function managedSection(fields) {
   if (fields.figures?.length) {
     const lines = ['## 图片', '']
     for (const figure of fields.figures) {
-      const label = '第 ' + figure.page + ' 页 ' + (figure.kind === 'table' ? '表' : figure.kind === 'formula' ? '公式' : '图') + ' ' + figure.index
+      const kindLabel = figure.kind === 'table' ? '表' : figure.kind === 'formula' ? '公式' : '图'
+      const label = figure.source === 'page-figure'
+        ? '第 ' + figure.page + ' 页 图版（整页图）'
+        : '第 ' + figure.page + ' 页 ' + kindLabel + ' ' + figure.index
       lines.push('- ![[' + figure.rel + ']] ' + label + (figure.caption ? '：' + String(figure.caption).replace(/\s+/g, ' ').trim() : ''))
     }
     blocks.push(lines.join('\n'))
@@ -197,9 +200,13 @@ export function recordFiles(record) {
  * 等于每页存一张 150dpi 整页 PNG（371 篇能到 GB 级、单篇镜像从秒级拖到分钟级）。
  * 抽出来单独导出，便于单测这个开关，不用真的跑 python。
  */
-export function figureCommand(settings, pdfAbs, outDirAbs) {
+export function figureCommand(settings, pdfAbs, outDirAbs, opts = {}) {
   const safe = settings && typeof settings === 'object' ? settings : {}
+  const pages = Array.isArray(opts.pages) ? opts.pages : []
+  const pageSpec = pages.length ? pagesToSpec(pages) : ''
   return [
+    ...(pageSpec ? ['--pages', pageSpec] : []),
+    ...(opts.figurePages === true ? ['--figure-pages'] : []),
     '--pdf', pdfAbs,
     '--out-dir', outDirAbs,
     '--dpi', String(safe.ocrDpi ?? 150),
@@ -207,6 +214,79 @@ export function figureCommand(settings, pdfAbs, outDirAbs) {
     ...(safe.figureCaptions === true ? ['--captions'] : []),
     ...(safe.layoutModelPath ? ['--layout-model', safe.layoutModelPath] : []),
   ]
+}
+
+/** [359,377,395,396] → "359,377,395-396"，给 figures.py 的 --pages。 */
+export function pagesToSpec(pages) {
+  const list = Array.isArray(pages)
+    ? [...new Set(pages.map(Number).filter(n => Number.isInteger(n) && n > 0))].sort((a, b) => a - b)
+    : []
+  const parts = []
+  let start = 0
+  let last = 0
+  const flush = () => {
+    if (!start) return
+    parts.push(start === last ? String(start) : String(start) + '-' + String(last))
+    start = 0
+    last = 0
+  }
+  for (const page of list) {
+    if (!start) {
+      start = page
+      last = page
+      continue
+    }
+    if (page === last + 1) {
+      last = page
+      continue
+    }
+    flush()
+    start = page
+    last = page
+  }
+  flush()
+  return parts.join(',')
+}
+
+/**
+ * 图版页候选：页缓存里 OCR 没有正文、且不是已判定空白页的页。
+ *
+ * 扫描书里的整页等值线图/曲线图/相图往往 OCR 不出一行字，正好是这些页；
+ * 只对它们整页裁图，成本是单篇几秒，不会像版面模型那样把整本书扫一遍。
+ */
+export function figurePageCandidates(rows) {
+  const out = []
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const page = Number(row?.page)
+    if (!Number.isInteger(page) || page <= 0) continue
+    if (String(row?.source || '') === 'blank') continue
+    if (String(row?.text ?? '').trim().length >= MIN_TEXT_CHARS) continue
+    out.push(page)
+  }
+  return [...new Set(out)].sort((a, b) => a - b)
+}
+
+/** 读 pages/<docId>.jsonl（索引阶段的页缓存）；没有就返回 []。 */
+export function readPageCacheRows(vault, docId) {
+  if (!vault || !docId) return []
+  const file = join(vault, '.dsh', 'runtime', 'library', 'pages', String(docId) + '.jsonl')
+  if (!existsSync(file)) return []
+  const rows = []
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      const text = line.trim()
+      if (!text) continue
+      try {
+        const row = JSON.parse(text)
+        if (row && typeof row === 'object') rows.push(row)
+      } catch {
+        // 单行损坏只丢这一行
+      }
+    }
+  } catch {
+    return []
+  }
+  return rows
 }
 
 export async function mirrorItem(input) {
@@ -325,19 +405,45 @@ export async function mirrorItem(input) {
     } else {
       const outDirAbs = join(vault, figuresDirRel)
       ensureDir(outDirAbs)
-      const result = await runJson(pythonExe, scriptPath('figures.py'), figureCommand(
-        settings,
-        join(zoteroDataDir, 'storage', mainKey, mainFile),
-        outDirAbs,
-      ), { timeoutMs: 30 * 60 * 1000 })
-      figures = (result.figures ?? []).map(figure => ({
+      const pdfAbs = join(zoteroDataDir, 'storage', mainKey, mainFile)
+      const toFigure = figure => ({
         rel: figurePath({ zone, noteStem, file: figure.file }),
         page: Number(figure.page) || 0,
         index: Number(figure.index) || 0,
         kind: figure.kind ?? 'figure',
         caption: figure.caption ?? '',
         source: figure.source ?? '',
-      }))
+      })
+      const result = await runJson(pythonExe, scriptPath('figures.py'), figureCommand(
+        settings,
+        pdfAbs,
+        outDirAbs,
+      ), { timeoutMs: 30 * 60 * 1000 })
+      figures = (result.figures ?? []).map(toFigure)
+      // 图版页：OCR 没有正文的页（整页等值线图/曲线图/相图），整页裁成一张图。
+      // 只处理这些页，成本单篇几秒；扫全本跑版面模型要几十分钟，默认不做。
+      try {
+        const candidates = figurePageCandidates(readPageCacheRows(vault, docId))
+        if (candidates.length) {
+          const pageResult = await runJson(pythonExe, scriptPath('figures.py'), figureCommand(
+            settings,
+            pdfAbs,
+            outDirAbs,
+            { pages: candidates, figurePages: true },
+          ), { timeoutMs: 30 * 60 * 1000 })
+          const seen = new Set(figures.map(item => item.rel))
+          for (const figure of pageResult.figures ?? []) {
+            const row = toFigure(figure)
+            if (!seen.has(row.rel)) {
+              seen.add(row.rel)
+              figures.push(row)
+            }
+          }
+        }
+      } catch (error) {
+        // 图版页抽图失败只记日志：不能把整篇镜像搞失败。
+        logger?.warn?.('[library] 图版页抽图失败 ' + docId + '：' + String(error?.message || error))
+      }
     }
   }
 

@@ -41,6 +41,9 @@ CAPTION_OVERLAP = 0.3
 LAYOUT_CONF = 0.25
 LAYOUT_CLASSES = {"figure": "fig", "table": "tab", "isolate_formula": "eq"}
 KIND_OF_PREFIX = {"fig": "figure", "tab": "table", "eq": "formula"}
+# 图版页裁图：灰度低于这个值算"墨迹"；裁出来的图小于这个边长就当没图（空白页/碎屑）。
+INK_THRESHOLD = 200
+FIG_PAGE_MIN_PT = 120.0
 
 try:
     import pymupdf
@@ -234,12 +237,114 @@ def _by_layout(page, out_dir, weights, page_no, dpi):
     return figures
 
 
-def extract(path, out_dir, pages, dpi, fallback_page, min_area_ratio, layout_weights, captions=False):
+def _page_figure(page, out_dir, page_no, dpi):
+    """图版页：把整页有墨迹的图面裁成一张图。
+
+    扫描书里的整页等值线图/曲线图/相图常常是"两张位图上下拼成一张图"，
+    从渲染页裁出来天然就是完整一张。做法是 72dpi 灰度探针统计每行/每列的
+    墨迹，去掉页眉页脚那种细窄条带，再按剩余内容的包围盒裁剪。
+    """
+    try:
+        probe = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
+    except Exception as exc:  # pragma: no cover
+        print("page-figure render failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return []
+    width, height = probe.width, probe.height
+    if width < 8 or height < 8:
+        return []
+    samples = probe.samples
+    row_ink = [0] * height
+    for y in range(height):
+        base = y * width
+        row = samples[base:base + width]
+        row_ink[y] = sum(1 for v in row if v < INK_THRESHOLD)
+    # 有墨迹的行先合并成"内容带"，再丢掉页眉页脚里的细窄带。
+    min_rows = max(2, int(width * 0.002))
+    bands = []
+    start = None
+    for y in range(height):
+        if row_ink[y] >= min_rows:
+            if start is None:
+                start = y
+        elif start is not None:
+            bands.append((start, y - 1))
+            start = None
+    if start is not None:
+        bands.append((start, height - 1))
+    if not bands:
+        return []
+    # 只保留"主体图面"及其紧邻的内容带：页眉的章节行、页码、页角小图标都离
+    # 主体很远，按 3% 页高的间隙阈值自然会被排除，不用猜该切多高。
+    max_gap = height * 0.03
+    bands.sort(key=lambda item: item[1] - item[0], reverse=True)
+    kept = [bands[0]]
+    changed = True
+    while changed:
+        changed = False
+        lo = min(top for top, _ in kept)
+        hi = max(bottom for _, bottom in kept)
+        for band in bands:
+            if band in kept:
+                continue
+            top, bottom = band
+            if top <= hi + max_gap and bottom >= lo - max_gap:
+                kept.append(band)
+                changed = True
+    y0 = min(top for top, _ in kept)
+    y1 = max(bottom for _, bottom in kept)
+    # 横向包围盒：只看保留下来的行带，避免把页眉页脚的页码/章节行算进来。
+    min_cols = max(2, int((y1 - y0 + 1) * 0.002))
+    col_ink = [0] * width
+    for y in range(y0, y1 + 1):
+        base = y * width
+        for x in range(width):
+            if samples[base + x] < INK_THRESHOLD:
+                col_ink[x] += 1
+    xs = [x for x in range(width) if col_ink[x] >= min_cols]
+    if not xs:
+        return []
+    x0, x1 = xs[0], xs[-1]
+    # 探针是 72dpi，1px = 1pt；换算成 PDF 坐标再留一点边距。
+    margin = 6.0
+    clip = pymupdf.Rect(x0 + 0.0, y0 + 0.0, x1 + 1.0, y1 + 1.0)
+    clip = pymupdf.Rect(
+        max(page.rect.x0, clip.x0 - margin),
+        max(page.rect.y0, clip.y0 - margin),
+        min(page.rect.x1, clip.x1 + margin),
+        min(page.rect.y1, clip.y1 + margin),
+    )
+    if clip.width < FIG_PAGE_MIN_PT or clip.height < FIG_PAGE_MIN_PT:
+        return []
+    use_dpi = max(200, int(dpi or 0))
+    crop = page.get_pixmap(clip=clip, dpi=use_dpi)
+    name = figure_name(page_no, 1, "page", ".png")
+    with open(os.path.join(out_dir, name), "wb") as fh:
+        fh.write(crop.tobytes("png"))
+    return [{
+        "page": page_no,
+        "index": 1,
+        "file": name,
+        "source": "page-figure",
+        "kind": "figure",
+        "bbox": [round(v, 1) for v in (clip.x0, clip.y0, clip.x1, clip.y1)],
+        "width": crop.width,
+        "height": crop.height,
+        "caption": "",
+        "conf": None,
+    }]
+
+
+def extract(path, out_dir, pages, dpi, fallback_page, min_area_ratio, layout_weights, captions=False,
+            page_figures=False):
     doc = pymupdf.open(path)
     os.makedirs(out_dir, exist_ok=True)
     out = []
     for page_no in pages:
         page = doc[page_no - 1]
+        # 图版页模式：传进来的页已经由宿主按"OCR 无正文"筛选过，直接整页裁图。
+        if page_figures:
+            out.extend(_page_figure(page, out_dir, page_no, dpi))
+            continue
         scanned = len((page.get_text("text") or "").strip()) < 40
         # 版面分析（pymupdf.layout 的神经网络模型）在 CPU 上约 1 秒/页，
         # 一篇 300+ 页的标准能吃掉好几分钟。只有显式要求图注时才跑。
@@ -317,12 +422,15 @@ def main(argv):
                     help="用 pymupdf.layout 做图注识别（CPU 上约 1 秒/页，默认关）")
     ap.add_argument("--min-area-ratio", type=float, default=0.02)
     ap.add_argument("--layout-model", default="")
+    ap.add_argument("--figure-pages", action="store_true",
+                    help="图版页模式：--pages 里列的是 OCR 无正文的图版页，整页按墨迹包围盒裁成图")
     args = ap.parse_args(argv)
     doc = pymupdf.open(args.pdf)
     total = doc.page_count
     doc.close()
     pages = parse_pages(args.pages, total)
-    emit(extract(args.pdf, args.out_dir, pages, args.dpi, args.fallback_page, args.min_area_ratio, args.layout_model, args.captions))
+    emit(extract(args.pdf, args.out_dir, pages, args.dpi, args.fallback_page, args.min_area_ratio, args.layout_model,
+                 args.captions, args.figure_pages))
     return 0
 
 

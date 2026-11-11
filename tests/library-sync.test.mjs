@@ -8,10 +8,12 @@ import {
   MANAGED_END,
   authorsOf,
   figureCommand,
+  figurePageCandidates,
   managedSection,
   mergeManaged,
   mirrorItem,
   moveToTrash,
+  pagesToSpec,
   parseCitekey,
   recordFiles,
   renderNote,
@@ -164,6 +166,27 @@ test('抽图命令：默认不加 --fallback-page / --captions，开启才加', 
   assert.deepEqual(withLayout.slice(-2), ['--layout-model', 'D:/m.pt'])
   // 未配置时不能出现空字符串参数（figures.py 会把它当路径）。
   assert.equal(withLayout.includes(''), false)
+})
+
+test('图版页：只挑 OCR 无正文的页，页面区间压缩给 figures.py', () => {
+  assert.equal(pagesToSpec([359, 377, 380, 381, 382]), '359,377,380-382')
+  assert.equal(pagesToSpec([]), '')
+  assert.equal(pagesToSpec([5, 3, 5, 0, -1]), '3,5')
+  const rows = [
+    { page: 1, text: '正文正文正文正文正文正文', source: 'text' },
+    { page: 359, text: '', source: 'ocr' },
+    { page: 360, text: '', source: 'blank' },
+    { page: 361, text: '短', source: 'ocr' },
+  ]
+  assert.deepEqual(figurePageCandidates(rows), [359, 361])
+  const cmd = figureCommand({ ocrDpi: 150 }, 'a.pdf', 'out', {
+    pages: [359, 361, 362],
+    figurePages: true,
+  })
+  assert.equal(cmd[cmd.indexOf('--pages') + 1], '359,361-362')
+  assert.ok(cmd.includes('--figure-pages'))
+  // 普通抽图不能带这两个参数：否则会把整本 PDF 当成图版页整页裁图。
+  assert.ok(!figureCommand({ ocrDpi: 150 }, 'a.pdf', 'out').includes('--figure-pages'))
 })
 
 /** 假 Zotero reader：一次返回全部条目，itemDetail 原样回 ref。 */
