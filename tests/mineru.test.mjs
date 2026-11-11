@@ -359,6 +359,38 @@ test('控制器：回答 MinerU 决策——选否则暂停自动同步并清空
     assert.equal(cont.action, 'continue')
     assert.equal(controller.pendingDecision(), null)
     assert.equal(readState(libraryDir).paused, false)
+    // 选"是"要落盘一份"本次改用本地 OCR"：面板重启/别的任务正在跑时也能认领，
+    // 否则用户点了"是"却什么都没发生（旧版就是这样卡住的）。
+    assert.equal(readState(libraryDir).ocrOverride.provider, 'ollama')
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('控制器：等待 MinerU 决策时不再启动事件同步，避免气泡被“任务在跑”挡住', async () => {
+  const { createLibraryController } = await import('../dist/library/controller.js')
+  const { readState, updateState } = await import('../dist/library/state.js')
+  const vault = tempDir('decision-wait')
+  try {
+    const libraryDir = join(vault, '.dsh', 'runtime', 'library')
+    const controller = createLibraryController({
+      ctx: {},
+      vaultPath: vault,
+      libraryDir,
+      settings: {
+        zoteroDataDir: '', embedModel: 'bge-m3:latest', ocrModel: 'deepseek-ocr:latest',
+        ollamaBaseUrl: 'http://127.0.0.1:1', mineruApiToken: 'fake', mineruDecisionTimeoutMs: 0,
+      },
+    })
+    updateState(libraryDir, {
+      pendingDecision: { kind: 'failed', message: '仍有 1 页没有文本', at: new Date().toISOString() },
+    })
+    const result = await controller.onEvent({ at: new Date().toISOString() })
+    assert.equal(result.suppressed, true)
+    assert.equal(String(result.reason || ''), 'waiting-decision')
+    // 只累计变更次数，没有真跑同步（没有服务时 runSync 会报缺服务）。
+    assert.equal(Number(readState(libraryDir).pendingEvents), 1)
+    assert.equal(readState(libraryDir).lastRunAt || null, null)
   } finally {
     rmSync(vault, { recursive: true, force: true })
   }

@@ -824,12 +824,19 @@ async function handleAct(controller, req) {
     return okEnvelope({ message: String(result.message || ''), ok: result.ok === true })
   }
   if (action === 'minerufallback') {
-    if (busy) return okEnvelope({ message: '当前有任务在跑，请稍后再确认 MinerU 气泡' })
+    // 决策必须能回答：不能再被 busy 挡住。之前等待气泡时可能有事件触发的同步
+    // 正在跑，点「是」只回一句"当前有任务在跑"，卡片就一直消不掉。
+    const pending = attempt(() => controller.pendingDecision(), null)
+    if (!pending || typeof pending !== 'object') {
+      return okEnvelope({ message: 'MinerU 气泡已经处理过了，无需再次确认' })
+    }
     const useLocalOcr = body.useLocalOcr === true
     const result = attempt(() => controller.respondToMineruDecision(useLocalOcr), null)
     if (!result) return failEnvelope('internal', '控制器缺少 MinerU 决策能力')
     if (result.ok === false) return failEnvelope('bad-request', result.error || '没有待确认的 MinerU 决策')
     if (result.action === 'continue') {
+      // 有任务在跑时不并发起新任务：控制器会在那个任务结束后自动续跑索引。
+      if (busy) return okEnvelope({ message: '已切换本地 Ollama，当前任务结束后会自动继续 OCR' })
       if (!startTask(controller, 'index')) return failEnvelope('internal', '控制器缺少 index 能力')
       return okEnvelope({ message: result.message })
     }
@@ -970,7 +977,7 @@ function writeUiReadyMarker(controller) {
       at: new Date().toISOString(),
       routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
       pid: process.pid,
-      build: '2.2.13-ui',
+      build: '2.2.14-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由

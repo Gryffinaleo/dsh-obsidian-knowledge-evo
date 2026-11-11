@@ -789,6 +789,8 @@ async function extractPagesViaMineru(input) {
           title: doc.title || '',
           pagesNeeded,
           pagesRemaining: Math.max(0, quota.remaining - apiPages),
+          dailyLimit: quota.limit,
+          day: quota.day,
           rawCode: error?.rawCode ?? null,
         })
       }
@@ -838,6 +840,8 @@ async function extractPagesViaMineru(input) {
       title: doc.title || '',
       pagesNeeded: contentMissing.length,
       pagesRemaining: Math.max(0, quota.remaining - apiPages),
+      dailyLimit: quota.limit,
+      day: quota.day,
       rawCode: null,
     })
   }

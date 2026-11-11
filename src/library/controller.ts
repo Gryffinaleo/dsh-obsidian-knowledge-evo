@@ -87,8 +87,37 @@ export function createLibraryController(options) {
   let stopRequested = false
   // 本次任务临时把 OCR 后端切到 Ollama（用户在额度气泡里选"是"）。
   let ocrProviderOverride = null
+  // 用户确认"是"时正好有别的任务占着锁：等那个任务结束再自动续跑索引。
+  let autoResumeIndex = false
   let decisionTimer = null
   const counters = { events: 0, syncs: 0, indexRuns: 0 }
+
+  /**
+   * 本次生效的 OCR 后端覆盖。
+   *
+   * 内存变量只覆盖"进程里已经排好队的那次运行"；如果用户在别的任务还在跑的
+   * 时候确认气泡，等那个任务走到建索引那一步时内存变量可能已经清掉了，所以
+   * 还要落盘一份，由 `runIndex` 在真正开始时读取、用完后清掉。
+   */
+  function currentOcrOverride() {
+    if (ocrProviderOverride) return ocrProviderOverride
+    const persisted = readState(libraryDir).ocrOverride
+    if (!persisted || persisted.provider !== 'ollama') return ''
+    // 落盘覆盖只作短期续跑用：超过 10 分钟还没新的建索引任务认领，就当它过期，
+    // 免得很久以后用户手动开始任务时莫名其妙全走本地 OCR。
+    const at = Date.parse(String(persisted.at || ''))
+    if (!Number.isFinite(at) || Date.now() - at > 10 * 60 * 1000) return ''
+    return 'ollama'
+  }
+
+  function clearOcrOverride() {
+    ocrProviderOverride = null
+    try {
+      if (readState(libraryDir).ocrOverride) updateState(libraryDir, { ocrOverride: null })
+    } catch {
+      // 清理失败只会让下一次任务多用一次本地 OCR，不影响正确性
+    }
+  }
 
   function clearStopSignal() {
     stopRequested = false
@@ -207,8 +236,16 @@ export function createLibraryController(options) {
     clearPendingDecision()
     if (useLocalOcr === true) {
       ocrProviderOverride = 'ollama'
+      // 落盘一份：用户可能在别的任务还在跑时确认，等它走到建索引那一步再读。
+      try {
+        updateState(libraryDir, { ocrOverride: { provider: 'ollama', at: new Date().toISOString() } })
+      } catch {
+        // 写不进状态时仍靠内存变量，本次运行照样生效
+      }
       progress.update({ state: 'idle', phase: 'start', message: '已切换本地 Ollama，继续 OCR 并建索引' })
       progress.flush()
+      // 别的任务还占着锁：等它结束后自动续跑索引，别让用户再点一次。
+      if (slot.busy) autoResumeIndex = true
       return { ok: true, action: 'continue', message: '已切换本地 Ollama，继续 OCR 并建索引' }
     }
     // MinerU 解析失败时选“否”：保持空闲，不启动本地 OCR，也不改动自动同步开关。
@@ -477,7 +514,8 @@ export function createLibraryController(options) {
     clearStopSignal()
     beginProgress('index')
     // 用户手动重新触发任务时，先清掉上一次遗留的待确认气泡；真正的决策由本次运行重新给出。
-    if (pendingDecision()) clearPendingDecision()
+    // 事件驱动的续跑（reentrant）不能悄悄吞掉气泡，否则用户还没回答卡片就消失了。
+    if (options.reentrant !== true && pendingDecision()) clearPendingDecision()
     let failure = null
     let stopped = false
     let waiting = false
@@ -504,8 +542,8 @@ export function createLibraryController(options) {
         limit: Number(input.limit) || 0,
         // 「停止当前任务」：篇边界检查进程内信号；篇内由 python 查 stop.flag。
         shouldStop: () => stopRequested,
-        // 用户在额度气泡里选了"是"时，本次任务临时改用 Ollama。
-        ocrProviderOverride,
+        // 用户在额度气泡里选了"是"时，本次任务临时改用 Ollama（内存或落盘的覆盖都算）。
+        ocrProviderOverride: currentOcrOverride(),
         // 每篇完成就更新它自己的「索引状态」块，长任务里笔记也能逐篇从
         // "排队中"变成"已索引"，而不是等整轮几小时跑完才一起刷新。
         onDocIndexed: record => {
@@ -586,7 +624,17 @@ export function createLibraryController(options) {
       slot.release(claim.previous)
       clearStopSignal()
       // 临时覆盖只对本次任务有效；用户没在设置里永久改成 Ollama。
-      ocrProviderOverride = null
+      clearOcrOverride()
+      // 确认"是"时若本任务正占着锁，等它结束后自动续跑一轮索引。
+      // 本次运行若停在等待决策（waiting），绝不能自动续跑：会把刚弹出的气泡清掉。
+      if (!waiting && autoResumeIndex && !slot.busy) {
+        autoResumeIndex = false
+        setTimeout(() => {
+          Promise.resolve(runIndex({})).catch(error => {
+            logger.warn?.('[library] 本地 OCR 自动续跑失败：' + String(error?.message || error))
+          })
+        }, 0)
+      }
     }
   }
 
@@ -636,8 +684,12 @@ export function createLibraryController(options) {
       // 镜像变了就顺手把向量化跟上，用户不必记着还要单独点一次索引。
       // 这里必须走 reentrant：外层占着 'sync'，普通 claim 会被自己挡掉。
       // dry_run 只算不改：绝不能因为它顺手启动真实的建索引任务。
+      // 有待确认的 MinerU 气泡时不启动：否则事件触发的同步会抢着跑索引，
+      // 用户在气泡里点「是」/「否」时被"当前有任务在跑"挡掉，卡片一直消不掉。
       let indexed = null
-      if (summary.mirrored > 0 && input.index !== false && input.dryRun !== true && summary.stopped !== true) {
+      const waitingForDecision = Boolean(pendingDecision())
+      if (summary.mirrored > 0 && input.index !== false && input.dryRun !== true
+        && summary.stopped !== true && !waitingForDecision) {
         try {
           indexed = await runIndex({}, { reentrant: true })
         } catch (error) {
@@ -665,6 +717,16 @@ export function createLibraryController(options) {
     } finally {
       slot.release(claim.previous)
       clearStopSignal()
+      // 用户在气泡里确认"是"时若正有别的任务占锁，这里等锁释放后再续跑索引。
+      // 有新的待确认气泡时不能续跑，否则会把它悄悄清掉。
+      if (autoResumeIndex && !slot.busy && !pendingDecision()) {
+        autoResumeIndex = false
+        setTimeout(() => {
+          Promise.resolve(runIndex({})).catch(error => {
+            logger.warn?.('[library] 本地 OCR 自动续跑失败：' + String(error?.message || error))
+          })
+        }, 0)
+      }
     }
   }
 
@@ -812,6 +874,15 @@ export function createLibraryController(options) {
       if (current.paused) {
         updateState(libraryDir, { pendingEvents: (Number(current.pendingEvents) || 0) + 1, lastEventAt: event?.at ?? new Date().toISOString() })
         return { ok: true, suppressed: true }
+      }
+      // 等用户回答 MinerU 气泡时不再起新任务：正在跑的任务/新任务会占住 busy，
+      // 让气泡里的「是」/「否」被 "当前有任务在跑" 挡掉，卡片怎么也点不掉。
+      if (pendingDecision()) {
+        updateState(libraryDir, {
+          pendingEvents: (Number(current.pendingEvents) || 0) + 1,
+          lastEventAt: event?.at ?? new Date().toISOString(),
+        })
+        return { ok: true, suppressed: true, reason: 'waiting-decision' }
       }
       updateState(libraryDir, { lastEventAt: event?.at ?? new Date().toISOString() })
       return runSync({})

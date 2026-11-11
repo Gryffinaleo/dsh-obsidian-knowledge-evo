@@ -250,6 +250,7 @@
           'prompt.stopFailed': '否，保持空闲',
           'prompt.hintFailed': '选“是”会用本地 Ollama 把本篇未完成的页 OCR 完再建索引；选“否”不启动本地 OCR，任务保持空闲。',
           'prompt.detail': '本篇需要 {need} 页，今日剩余 {left} 页（上限 {limit} 页/天）',
+          'prompt.detailUnlimited': '本篇需要 {need} 页，今日剩余 {left} 页（未设每日上限）',
           'phase.mineru:plan': 'MinerU 规划页段',
           'phase.mineru:upload': 'MinerU 上传',
           'phase.mineru:wait': 'MinerU 解析等待',
@@ -471,6 +472,7 @@
           'prompt.stopFailed': 'No, stay idle',
           'prompt.hintFailed': 'Yes uses local Ollama to OCR the unfinished pages of this document, then indexes it. No starts no local OCR and leaves the task idle.',
           'prompt.detail': 'This document needs {need} pages; {left} pages left today (limit {limit}/day).',
+          'prompt.detailUnlimited': 'This document needs {need} pages; {left} pages left today (no daily limit).',
           'phase.mineru:plan': 'MinerU planning pages',
           'phase.mineru:upload': 'MinerU uploading',
           'phase.mineru:wait': 'MinerU waiting',
@@ -879,8 +881,11 @@
         var busy = props.pending !== null
         // kind=failed：MinerU 解析失败；kind=quota/token：额度/凭据问题。
         var failed = prompt.kind === 'failed'
-        var detail = num(prompt.pagesNeeded) > 0
-          ? fill(t('prompt.detail'), {
+        // 只有额度/Token 场景才显示"今日剩余多少页"；解析失败不是额度问题，
+        // 显示出来反而会误导（旧版这里是"上限 0 页/天"）。
+        var hasLimit = num(prompt.dailyLimit) > 0
+        var detail = !failed && num(prompt.pagesNeeded) > 0
+          ? fill(t(hasLimit ? 'prompt.detail' : 'prompt.detailUnlimited'), {
             need: fmtNum(prompt.pagesNeeded),
             left: fmtNum(prompt.pagesRemaining),
             limit: fmtNum(prompt.dailyLimit)
@@ -932,6 +937,11 @@
         var setNonce = noncePair[1]
         var aliveRef = useRef(true)
         var alertedRef = useRef(null)
+        // 已经回答过、但服务端快照还没刷新的那个气泡（按 at 记）。
+        // 点完按钮先本地收起卡片，不能等 POST/轮询回来才消失。
+        var answeredPair = useState('')
+        var answeredAt = answeredPair[0]
+        var setAnsweredAt = answeredPair[1]
         var visible = !props || props.visible !== false
 
         useEffect(function () {
@@ -957,7 +967,7 @@
           }
         }, [visible, nonce])
 
-        var runAction = function (action, extra) {
+        var runAction = function (action, extra, onError) {
           if (pending !== null) return
           setPending(action)
           setMessage(null)
@@ -974,7 +984,18 @@
             if (!aliveRef.current) return
             setPending(null)
             if (action === 'stop') setStopping(false)
+            if (typeof onError === 'function') onError()
             setError(readableError(cause))
+          })
+        }
+
+        // 回答 MinerU 气泡：先本地收起卡片，再发请求；失败才把它放回来。
+        var answerPrompt = function (useLocalOcr) {
+          if (!snap || !snap.prompt) return
+          var at = String(snap.prompt.at || 'pending')
+          setAnsweredAt(at)
+          runAction('mineruFallback', { useLocalOcr: useLocalOcr }, function () {
+            setAnsweredAt('')
           })
         }
 
@@ -1021,14 +1042,16 @@
         }
 
         // 额度/Token 确认：内联卡片，放在面板最上面，绝不遮挡聊天界面。
-        if (snap && snap.prompt) {
+        // answeredAt 命中时说明用户已经点过答案、只是快照还没刷新：先收起卡片，
+        // 避免出现"点了按钮卡片却一直不动"的假死观感。
+        if (snap && snap.prompt && answeredAt !== String(snap.prompt.at || 'pending')) {
           children.push(h(PromptCard, {
             key: 'prompt-card',
             t: t,
             prompt: snap.prompt,
             pending: pending,
-            onUseLocal: function () { runAction('mineruFallback', { useLocalOcr: true }) },
-            onStop: function () { runAction('mineruFallback', { useLocalOcr: false }) }
+            onUseLocal: function () { answerPrompt(true) },
+            onStop: function () { answerPrompt(false) }
           }))
         }
 
