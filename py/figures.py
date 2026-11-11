@@ -44,6 +44,11 @@ KIND_OF_PREFIX = {"fig": "figure", "tab": "table", "eq": "formula"}
 # 图版页裁图：灰度低于这个值算"墨迹"；裁出来的图小于这个边长就当没图（空白页/碎屑）。
 INK_THRESHOLD = 200
 FIG_PAGE_MIN_PT = 120.0
+# 整页都是深色照片的（封面/彩页）不当图版页：这类页裁出来是装饰，不是插图。
+COVER_DARK_RATIO = 0.25
+# 扁平长条（章节隔页上的装饰字/线条）不当图版页：真正的插图不会只有页高一半。
+DIVIDER_ASPECT = 1.6
+DIVIDER_HEIGHT_RATIO = 0.5
 
 try:
     import pymupdf
@@ -262,10 +267,20 @@ def _page_figure(page, out_dir, page_no, dpi):
         return []
     samples = probe.samples
     row_ink = [0] * height
+    dark_pixels = 0
     for y in range(height):
         base = y * width
         row = samples[base:base + width]
-        row_ink[y] = sum(1 for v in row if v < INK_THRESHOLD)
+        cnt = 0
+        for v in row:
+            if v < INK_THRESHOLD:
+                cnt += 1
+                if v < 100:
+                    dark_pixels += 1
+        row_ink[y] = cnt
+    # 整页深色照片（封面/彩页/雷达屏幕照）：裁出来只是装饰，不是插图。
+    if (dark_pixels / float(width * height)) > COVER_DARK_RATIO:
+        return []
     # 有墨迹的行先合并成"内容带"，再丢掉页眉页脚里的细窄带。
     min_rows = max(2, int(width * 0.002))
     bands = []
@@ -323,8 +338,12 @@ def _page_figure(page, out_dir, page_no, dpi):
     )
     if clip.width < FIG_PAGE_MIN_PT or clip.height < FIG_PAGE_MIN_PT:
         return []
+    # 章节隔页上的装饰字/线条：扁平长条、只占页高一半以下，不是插图。
+    if clip.width > clip.height * DIVIDER_ASPECT and clip.height < page.rect.height * DIVIDER_HEIGHT_RATIO:
+        return []
     use_dpi = max(200, int(dpi or 0))
-    crop = page.get_pixmap(clip=clip, dpi=use_dpi)
+    # 灰度出图：书里的图版基本都是线稿/扫描灰度，PNG 体积能小到三分之一。
+    crop = page.get_pixmap(clip=clip, dpi=use_dpi, colorspace=pymupdf.csGRAY)
     name = figure_name(page_no, 1, "page", ".png")
     with open(os.path.join(out_dir, name), "wb") as fh:
         fh.write(crop.tobytes("png"))
