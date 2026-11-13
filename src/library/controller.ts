@@ -10,6 +10,7 @@
  *
  * @module dsh-obsidian-knowledge-evo/library/controller
  */
+import { randomUUID } from 'node:crypto'
 import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { VECTOR_DIR } from './detect.js'
@@ -1223,14 +1224,14 @@ export function registerLibrary(controller, ctx) {
     try {
       push(commands.register({
         name: 'obsidian',
-        description: 'Obsidian 文献库：/obsidian status|sync|index|search <词>|models|doctor|pause|resume|stop；直接输入问题也会做本地检索',
+        description: 'Obsidian 文献库：/obsidian status|sync|index|search <词>|models|doctor|pause|resume|stop；直接输入问题会交给模型基于本地库回答',
         input: { hint: 'status | sync | index | search <关键词> | models | doctor | pause | resume | stop（或直接输入问题）' },
         async handler(invocation) {
           try {
             if (invocation?.signal?.aborted) return { kind: 'error', text: '已取消' }
             const raw = String(invocation?.rawInput ?? '').trim()
             const [sub, ...rest] = raw.split(/\s+/)
-            return await runSubcommand(controller, String(sub ?? '').toLowerCase(), rest.join(' '), raw)
+            return await runSubcommand(controller, String(sub ?? '').toLowerCase(), rest.join(' '), raw, invocation)
           } catch (error) {
             return { kind: 'error', text: String(error?.message || error) }
           }
@@ -1260,7 +1261,34 @@ function safeGet(ctx, name) {
   }
 }
 
-async function runSubcommand(controller, sub, arg, raw = '') {
+/**
+ * 把 `/obsidian <自由问题>` 变成一条真正会进入模型上下文的 user 消息。
+ *
+ * 命令处理器的返回值只是「直接面向用户的命令结果」，**不会**成为模型消息；
+ * 所以用户输入问题后，必须由命令自己把问题作为 user 消息投递给接收命令的
+ * agent（`agent.steer(...)`），模型才会看到并回答。旧实现把问题当成
+ * `/obsidian search` 在本地检索一遍、只把命中的原始片段当命令结果打出来，
+ * 模型什么也没收到，表现就是「智能体识别不到这个问题、也无法回答」。
+ *
+ * @param {string} question 用户在 `/obsidian ` 后面输入的问题
+ * @returns {{id:string, role:'user', content:Array<{type:'text', text:string}>, source:{kind:'user'}}}
+ */
+export function obsidianQuestionMessage(question) {
+  const text = String(question ?? '').trim()
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{
+      type: 'text',
+      // 明确指向本地库检索：即使技能没有自动触发，模型也会用 lit_search 而不是凭记忆编。
+      text: '请基于本地 Obsidian 文献库（lit_search、02Literature 笔记）回答下面的问题；'
+        + '库里检索不到就直说没找到，不要编造引文、页码或作者：\n\n' + text,
+    }],
+    source: { kind: 'user' },
+  }
+}
+
+async function runSubcommand(controller, sub, arg, raw = '', invocation = null) {
   const ok = message => ({ kind: 'success', text: message })
   const doSearch = async query => {
     const result = await controller.runSearch({ query, top: 8 })
@@ -1319,11 +1347,24 @@ async function runSubcommand(controller, sub, arg, raw = '') {
       if (!arg.trim()) return { kind: 'error', text: '用法：/obsidian search <关键词>' }
       return doSearch(arg)
     }
-    default:
-      // 没写子命令、直接输入问题：当作本地检索。这样 `/obsidian 我库里哪篇讲了…`
-      // 和 `/obsidian search …` 都能用，不需要记两套命令。
-      if (raw) return doSearch(raw)
-      return { kind: 'error', text: '用法：/obsidian status|sync|index|search <关键词>|models|doctor|pause|resume|stop' }
+    default: {
+      // 没写子命令、直接输入问题：交给模型基于本地库回答。
+      // 这里不能只做本地检索：命令结果不进模型上下文，用户会感觉「没人回答」。
+      if (!raw) return { kind: 'error', text: '用法：/obsidian status|sync|index|search <关键词>|models|doctor|pause|resume|stop，或 /obsidian <问题>' }
+      const agent = invocation && typeof invocation === 'object' ? invocation.agent : null
+      if (!agent || typeof agent.steer !== 'function') {
+        return {
+          kind: 'error',
+          text: '当前会话无法把问题转交模型（缺少 agent 上下文）：请直接在聊天里提问，或用 /obsidian search <关键词> 做本地检索。',
+        }
+      }
+      try {
+        agent.steer(obsidianQuestionMessage(raw))
+      } catch (error) {
+        return { kind: 'error', text: '问题转交模型失败：' + String(error?.message || error) }
+      }
+      return ok('已把问题交给模型，正在基于本地文献库回答。')
+    }
   }
 }
 

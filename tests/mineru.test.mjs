@@ -477,3 +477,19 @@ test('面板视图：MinerU 额度与待确认气泡字段（绝不含 Token）'
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('/obsidian <问题>：转成真正的 user 消息交给模型，而不是只做本地检索', async () => {
+  const { obsidianQuestionMessage } = await import('../dist/library/controller.js')
+  // 命令处理器返回的文本不会进入模型上下文；问题必须由 agent.steer 以 user 消息投递。
+  const message = obsidianQuestionMessage('  我库里哪篇讲了海杂波建模？ ')
+  assert.equal(message.role, 'user')
+  assert.equal(message.source.kind, 'user')
+  assert.equal(typeof message.id, 'string')
+  assert.ok(message.id.length >= 8)
+  assert.equal(message.content.length, 1)
+  assert.equal(message.content[0].type, 'text')
+  assert.match(message.content[0].text, /lit_search/)
+  assert.match(message.content[0].text, /我库里哪篇讲了海杂波建模？$/)
+  // 空问题也要能安全构造（命令层会先拦空输入，这里只保证不抛）。
+  assert.equal(obsidianQuestionMessage(undefined).role, 'user')
+})

@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 2.2.19 — 修复 `/obsidian <问题>` 智能体收不到问题（2026-11-13）
+
+### 根因：命令结果不会进入模型上下文
+- DSH 的斜杠命令是「直接面向用户」的：`ctx.commands.register()` 的 handler 返回值只作为命令结果渲染，**不构成模型消息**（见 `@deepseek-ai/dsh-commands` 文档「模型看到的内容」）。
+- 旧实现把 `/obsidian 我库里哪篇讲了…` 的剩余输入当成 `/obsidian search`，在本地跑一次向量检索，把命中的原始片段当命令结果打出来；模型从未收到这条问题，于是表现为「智能体识别不到这个问题，也无法回答」。
+- 修复：自由文本分支改为构造一条真正的 user 消息，通过命令处理器拿到的 `agent.steer()` 投递给接收命令的 agent（与 `dsh-plan-mode` 的 `/plan <message>` 同一做法）。消息文本明确要求基于本地库用 `lit_search`/02Literature 笔记回答、检索不到就直说、不要编造引文。
+- `/obsidian search <关键词>` 仍保留原来的本地检索行为；`status|sync|index|models|doctor|pause|resume|stop` 不变。
+- 命令处理器拿不到 agent 上下文时回退为明确报错（并提示可直接在聊天里提问），不再静默只做检索。
+
+### 工程
+- 新增 `obsidianQuestionMessage()` 纯函数（消息形状可单测）；测试 284 全绿；版本 2.2.19。
+
 ## 2.2.18 — 图版页去噪与灰度出图：封面/章节隔页不再进图库（2026-11-11）
 
 ### 修复：封面、章节隔页被当成图版页

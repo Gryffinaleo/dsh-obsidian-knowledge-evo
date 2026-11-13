@@ -15,7 +15,7 @@ import { registerUiRoutes } from './library/ui.js'
 export const name = 'dsh-obsidian-knowledge-evo'
 export const inject = ['agentLoop','workspaceRegistry','tools']
 export { Config } from './library/settings.js'
-const BUILD='2.2.18-desktop'
+const BUILD='2.2.19-desktop'
 
 /**
  * 插件入口。
