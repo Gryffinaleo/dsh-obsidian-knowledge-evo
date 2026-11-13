@@ -977,7 +977,7 @@ function writeUiReadyMarker(controller) {
       at: new Date().toISOString(),
       routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
       pid: process.pid,
-      build: '2.2.19-ui',
+      build: '2.2.20-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由

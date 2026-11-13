@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2.2.20 — 统一文献库问答入口：删除 /obsidian-qa，只保留 /obsidian（2026-11-13）
+
+### 变更：一个命令，不再两套
+- `/obsidian <问题>` 和 `/obsidian-qa` 功能重叠，删除 `obsidian-qa` 技能（目录已移到 `.dsh/runtime/removed/skills/` 备份，可恢复），只保留 `/obsidian`。
+- 原技能里的回答协议内联进 `/obsidian` 投递给模型的 user 消息：先 `lit_search`、最多换 3 个角度、结论先行 + `[[笔记]] p.N [@citekey]` 出处、没命中写“库里没找到”、不编造页码/引文/作者、不触发 `lit_index`/`lit_sync`/`lit_resume` 这类重活、默认 250–500 字。
+- 只发 `/obsidian` 不带问题时追问“想问库里的什么？”，不自行选主题。
+- 治理技能 `dsh-obsidian-knowledge-evo` 补了「Literature Q&A entry point」说明：问答统一走 `/obsidian`，普通聊天里的文献问题也应优先 `lit_search`。
+
+### 工程
+- 测试 285 全绿；版本 2.2.20。
+
 ## 2.2.19 — 修复 `/obsidian <问题>` 智能体收不到问题（2026-11-13）
 
 ### 根因：命令结果不会进入模型上下文

@@ -489,6 +489,10 @@ test('/obsidian <问题>：转成真正的 user 消息交给模型，而不是�
   assert.equal(message.content.length, 1)
   assert.equal(message.content[0].type, 'text')
   assert.match(message.content[0].text, /lit_search/)
+  // 原 /obsidian-qa 技能的问答协议已内联到这里（命令统一为 /obsidian）。
+  assert.match(message.content[0].text, /库里没找到/)
+  assert.match(message.content[0].text, /不.*编造|绝不编造/)
+  assert.match(message.content[0].text, /citation|citekey/)
   assert.match(message.content[0].text, /我库里哪篇讲了海杂波建模？$/)
   // 空问题也要能安全构造（命令层会先拦空输入，这里只保证不抛）。
   assert.equal(obsidianQuestionMessage(undefined).role, 'user')
