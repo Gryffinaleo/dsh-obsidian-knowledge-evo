@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Version](https://img.shields.io/badge/version-2.2.19-0e7490.svg?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-DeepSeek%20Harness%20Desktop-4c1d95.svg?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
-[![Tests](https://img.shields.io/badge/tests-284%20passing-16a34a.svg?style=flat-square)](tests)
+[![Tests](https://img.shields.io/badge/tests-285%20passing-16a34a.svg?style=flat-square)](tests)
 
 </div>
 

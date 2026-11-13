@@ -493,3 +493,55 @@ test('/obsidian <问题>：转成真正的 user 消息交给模型，而不是�
   // 空问题也要能安全构造（命令层会先拦空输入，这里只保证不抛）。
   assert.equal(obsidianQuestionMessage(undefined).role, 'user')
 })
+
+test('/obsidian 命令：自由问题经 agent.steer 投递；子命令不投递；无 agent 上下文时明确报错', async () => {
+  const { createLibraryController, registerLibrary } = await import('../dist/library/controller.js')
+  const registered = []
+  const commandsService = { register(definition) { registered.push(definition); return () => {} } }
+  const ctx = {
+    get: name => (name === 'commands' ? commandsService : null),
+    tools: { register() { return () => {} } },
+  }
+  const vault = tempDir('obsidian-command')
+  try {
+    const controller = createLibraryController({
+      ctx,
+      vaultPath: vault,
+      libraryDir: join(vault, '.dsh', 'runtime', 'library'),
+      settings: {
+        zoteroDataDir: '', embedModel: 'bge-m3:latest', ocrModel: 'deepseek-ocr:latest',
+        ollamaBaseUrl: 'http://127.0.0.1:1', mineruDecisionTimeoutMs: 0,
+      },
+    })
+    registerLibrary(controller, ctx)
+    const command = registered.find(item => item.name === 'obsidian')
+    assert.ok(command, '应注册 /obsidian 命令')
+    const steered = []
+    const result = await command.handler({
+      agent: { steer(message) { steered.push(message) } },
+      rawInput: ' 我库里哪篇讲了海杂波？ ',
+      signal: new AbortController().signal,
+    })
+    assert.equal(result.kind, 'success')
+    assert.equal(steered.length, 1)
+    assert.equal(steered[0].role, 'user')
+    assert.equal(steered[0].source.kind, 'user')
+    assert.match(steered[0].content[0].text, /海杂波/)
+    // 子命令（如 status）走命令结果，不往模型里塞用户消息。
+    const status = await command.handler({
+      agent: { steer() { throw new Error('status 不该 steer') } },
+      rawInput: 'status',
+      signal: new AbortController().signal,
+    })
+    assert.equal(status.kind, 'success')
+    // 没有 agent 上下文：必须明确报错并给出替代做法，不能静默只跑本地检索。
+    const noAgent = await command.handler({
+      rawInput: '我库里哪篇讲了海杂波？',
+      signal: new AbortController().signal,
+    })
+    assert.equal(noAgent.kind, 'error')
+    assert.match(noAgent.text, /agent|聊天里提问/)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
