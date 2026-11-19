@@ -33,6 +33,16 @@
       // The locale service is late-mounted relative to some renders; keep the
       // last one seen at apply time so components can bind without props.t.
       var localeSvc = null
+      // 插件 ctx：设置页要用 ctx.get('uiWorkspace') 拿目录选择器（可能晚挂载，故每次点击时再查）。
+      var pluginCtx = null
+      /** 运行期查服务：apply 早期还没挂上的服务，在点击时再查一次。 */
+      function lookupService(name) {
+        if (!pluginCtx) return null
+        try {
+          if (typeof pluginCtx.get === 'function') return pluginCtx.get(name) || null
+        } catch (error) { /* service not mounted */ }
+        return pluginCtx[name] || null
+      }
       // betterSidebar 服务（可选）：额度确认气泡出现时用它把「Obsidian 文献库」页切到前台。
       var sidebarSvc = null
 
@@ -183,6 +193,31 @@
           'settings.off': '关',
           'settings.loadFailed': '读取设置失败：{msg}',
           'settings.saveFailed': '保存失败：{msg}',
+          'vault.title': '知识库位置',
+          'vault.hint': '插件在这里镜像 Zotero 文献、写入向量索引。换库请先「检测完整性」再保存；保存后重新加载插件（或重启 DSH）生效。填绝对路径，其它工作区也能用同一个库。',
+          'vault.current': '当前生效库',
+          'vault.source.config': '来自插件配置',
+          'vault.source.settings-ui': '来自本插件设置',
+          'vault.source.detected': '自动发现的库',
+          'vault.source.env': '来自环境变量 DSH_KNOWLEDGE_VAULT',
+          'vault.source.none': '尚未确定',
+          'vault.pick': '选择目录…',
+          'vault.check': '检测完整性',
+          'vault.checking': '检测中…',
+          'vault.save': '保存并应用',
+          'vault.saving': '保存中…',
+          'vault.empty': '请先填写或选择知识库目录。',
+          'vault.pickUnavailable': '这个界面没有目录选择器，请手动输入绝对路径。',
+          'vault.checkFailedSave': '检测未通过，未保存：先按下面的错误项修正目录。',
+          'vault.saveFailedChecks': '保存失败：目录未通过完整性检测。',
+          'vault.restart': '已保存。重新加载插件（或重启 DSH）后会用新库初始化。',
+          'vault.saved': '已是最新库路径，无需保存。',
+          'vault.reportOk': '检测通过',
+          'vault.reportFail': '检测未通过：{n} 项错误',
+          'vault.reportWarn': '（另有 {n} 项提醒）',
+          'vault.level.ok': '通过',
+          'vault.level.warn': '提醒',
+          'vault.level.error': '错误',
           'group.connection': '连接',
           'group.models': '模型',
           'group.parsing': '解析',
@@ -405,6 +440,31 @@
           'settings.off': 'off',
           'settings.loadFailed': 'Failed to read settings: {msg}',
           'settings.saveFailed': 'Save failed: {msg}',
+          'vault.title': 'Knowledge base location',
+          'vault.hint': 'The plugin mirrors Zotero literature and writes the vector index here. Run the integrity check before saving; reload the plugin (or restart DSH) to apply. Use an absolute path so every workspace uses the same vault.',
+          'vault.current': 'Effective vault',
+          'vault.source.config': 'from plugin config',
+          'vault.source.settings-ui': 'from this settings page',
+          'vault.source.detected': 'auto-detected vault',
+          'vault.source.env': 'from DSH_KNOWLEDGE_VAULT',
+          'vault.source.none': 'not determined',
+          'vault.pick': 'Choose folder…',
+          'vault.check': 'Check integrity',
+          'vault.checking': 'Checking…',
+          'vault.save': 'Save and apply',
+          'vault.saving': 'Saving…',
+          'vault.empty': 'Enter or choose a vault directory first.',
+          'vault.pickUnavailable': 'No directory picker in this UI; type an absolute path.',
+          'vault.checkFailedSave': 'Check failed; not saved. Fix the errors below first.',
+          'vault.saveFailedChecks': 'Save failed: the directory did not pass the integrity check.',
+          'vault.restart': 'Saved. Reload the plugin (or restart DSH) to initialize with the new vault.',
+          'vault.saved': 'Already the current vault; nothing to save.',
+          'vault.reportOk': 'Check passed',
+          'vault.reportFail': 'Check failed: {n} error(s)',
+          'vault.reportWarn': '({n} warning(s))',
+          'vault.level.ok': 'OK',
+          'vault.level.warn': 'Warn',
+          'vault.level.error': 'Error',
           'group.connection': 'Connection',
           'group.models': 'Models',
           'group.parsing': 'Parsing',
@@ -563,7 +623,15 @@
         '.oke-toggle-dot{position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--dsw-alias-label-secondary);transition:transform .15s ease,background .15s ease}',
         '.oke-toggle-on{background:var(--dsw-alias-brand-primary);border-color:var(--dsw-alias-brand-primary)}',
         '.oke-toggle-on .oke-toggle-dot{transform:translateX(16px);background:var(--dsw-alias-label-primary-foreground)}',
-        '.oke-footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}'
+        '.oke-footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}',
+        '.oke-checklist{list-style:none;margin:2px 0 0;padding:0;display:flex;flex-direction:column;gap:3px}',
+        '.oke-check{display:flex;gap:6px;align-items:flex-start;font-size:11px;line-height:1.5}',
+        '.oke-check-tag{flex:none;min-width:30px;border-radius:4px;padding:0 4px;text-align:center;font-size:10px;background:var(--dsw-alias-bg-layer-2)}',
+        '.oke-check-ok .oke-check-tag{color:var(--dsw-alias-state-success-primary)}',
+        '.oke-check-warn .oke-check-tag{color:var(--dsw-alias-label-secondary)}',
+        '.oke-check-error .oke-check-tag{color:var(--dsw-alias-state-error-primary)}',
+        '.oke-check-label{flex:none;color:var(--dsw-alias-label-secondary)}',
+        '.oke-check-detail{min-width:0;overflow-wrap:anywhere}'
       ].join('')
 
       // ---------------------------------------------------------------- utils
@@ -1396,7 +1464,6 @@
           id: 'connection',
           fields: [
             { key: 'zoteroDataDir', type: 'text' },
-            { key: 'vaultPath', type: 'text' },
             { key: 'ollamaBaseUrl', type: 'text' },
             { key: 'pythonExe', type: 'text' }
           ]
@@ -1473,6 +1540,181 @@
         if (value === undefined || value === null || value === '') return t('field.none')
         if (typeof value === 'boolean') return value ? t('settings.on') : t('settings.off')
         return String(value)
+      }
+
+      /** 完整性检测报告：逐项 ok / warn / error。 */
+      function VaultReport(props) {
+        var t = props.t
+        var report = props.report
+        if (!report || typeof report !== 'object') return null
+        var checks = Array.isArray(report.checks) ? report.checks : []
+        var summary = report.summary && typeof report.summary === 'object' ? report.summary : {}
+        var head = report.ok === true
+          ? t('vault.reportOk')
+          : fill(t('vault.reportFail'), { n: num(summary.error) })
+        var warnText = num(summary.warn) > 0 ? ' ' + fill(t('vault.reportWarn'), { n: num(summary.warn) }) : ''
+        return h('div', { className: 'oke-stack' },
+          h('div', { className: 'oke-hint' }, head + warnText),
+          checks.length === 0 ? null : h('ul', { className: 'oke-checklist' },
+            checks.map(function (item, index) {
+              var level = item && (item.level === 'ok' || item.level === 'warn' || item.level === 'error') ? item.level : 'warn'
+              return h('li', { key: item && item.id ? item.id + '-' + index : index, className: 'oke-check oke-check-' + level },
+                h('span', { className: 'oke-check-tag' }, t('vault.level.' + level)),
+                h('span', { className: 'oke-check-label' }, String(item && item.label ? item.label : '') + '：'),
+                h('span', { className: 'oke-check-detail' }, String(item && item.detail ? item.detail : ''))
+              )
+            })
+          )
+        )
+      }
+
+      /**
+       * 知识库位置：手动选择目录 + 完整性检测 + 保存。
+       *
+       * 「检测」走 host 的 vault-check（只读，不落盘）；「保存并应用」先检测、通过后写进
+       * 当前库的 settings-ui.json；因为库路径只在插件加载时解析，保存后提示重新加载插件。
+       */
+      function VaultBlock(props) {
+        var t = props.t
+        var settings = props.snap && props.snap.settings && typeof props.snap.settings === 'object' ? props.snap.settings : {}
+        var current = settings.vaultPath ? String(settings.vaultPath) : ''
+        var source = settings.vaultPathSource ? String(settings.vaultPathSource) : 'none'
+        var inputPair = useState(current)
+        var input = inputPair[0]
+        var setInput = inputPair[1]
+        var reportPair = useState(null)
+        var report = reportPair[0]
+        var setReport = reportPair[1]
+        var busyPair = useState('')
+        var busy = busyPair[0]
+        var setBusy = busyPair[1]
+        var msgPair = useState(null)
+        var msg = msgPair[0]
+        var setMsg = msgPair[1]
+        var errPair = useState(null)
+        var error = errPair[0]
+        var setError = errPair[1]
+        var aliveRef = useRef(true)
+
+        useEffect(function () {
+          aliveRef.current = true
+          return function () { aliveRef.current = false }
+        }, [])
+        useEffect(function () { setInput(current) }, [current])
+
+        var check = function (path) {
+          var target = String(path === undefined || path === null ? input : path).trim()
+          if (!target) {
+            setError(t('vault.empty'))
+            return Promise.resolve(null)
+          }
+          setBusy('check')
+          setError(null)
+          setMsg(null)
+          return post('vault-check', { path: target }).then(function (value) {
+            if (!aliveRef.current) return null
+            setBusy('')
+            setReport(value || null)
+            return value || null
+          }).catch(function (cause) {
+            if (!aliveRef.current) return null
+            setBusy('')
+            setError(readableError(cause))
+            return null
+          })
+        }
+
+        var pick = function () {
+          var workspace = lookupService('uiWorkspace')
+          if (!workspace || typeof workspace.pickDirectory !== 'function') {
+            setError(t('vault.pickUnavailable'))
+            return
+          }
+          setError(null)
+          setMsg(null)
+          Promise.resolve(workspace.pickDirectory()).then(function (path) {
+            if (!aliveRef.current || !path) return undefined
+            var next = String(path)
+            setInput(next)
+            setReport(null)
+            return check(next)
+          }).catch(function (cause) {
+            if (!aliveRef.current) return
+            setError(readableError(cause))
+          })
+        }
+
+        var save = function () {
+          var target = String(input || '').trim()
+          if (!target) {
+            setError(t('vault.empty'))
+            return
+          }
+          setBusy('save')
+          setError(null)
+          setMsg(null)
+          post('vault-check', { path: target }).then(function (value) {
+            if (!aliveRef.current) return null
+            setReport(value || null)
+            if (!value || value.ok !== true) {
+              setBusy('')
+              setError(t('vault.checkFailedSave'))
+              return null
+            }
+            return post('vault-set', { path: target })
+          }).then(function (result) {
+            if (!aliveRef.current || !result) return
+            setBusy('')
+            if (result.report) setReport(result.report)
+            if (result.saved === true) setMsg(result.restartRequired ? t('vault.restart') : t('vault.saved'))
+            else setError(t('vault.saveFailedChecks'))
+          }).catch(function (cause) {
+            if (!aliveRef.current) return
+            setBusy('')
+            setError(readableError(cause))
+          })
+        }
+
+        var sourceLabel = source === 'config' || source === 'settings-ui' || source === 'detected' || source === 'env'
+          ? t('vault.source.' + source)
+          : t('vault.source.none')
+        var disabled = busy !== '' || savingHint()
+
+        function savingHint() {
+          return props.saving === true
+        }
+
+        return h('section', { className: 'oke-group', key: 'vault' },
+          h('h4', { className: 'oke-group-title' }, t('vault.title')),
+          h('p', { className: 'oke-hint' }, t('vault.hint')),
+          h('div', { className: 'oke-field' },
+            h('label', { className: 'oke-field-label', htmlFor: 'oke-field-vaultPath' }, t('field.vaultPath')),
+            h('input', {
+              id: 'oke-field-vaultPath',
+              className: 'oke-input',
+              type: 'text',
+              value: input,
+              spellCheck: false,
+              onChange: function (event) { setInput(event.target.value) }
+            }),
+            h('div', { className: 'oke-hint' },
+              t('vault.current') + '：' + (current || t('field.none')) + ' · ' + sourceLabel)
+          ),
+          h('div', { className: 'oke-row-inline' },
+            h(Btn, { label: t('vault.pick'), onClick: pick, disabled: disabled }),
+            h(Btn, { label: busy === 'check' ? t('vault.checking') : t('vault.check'), onClick: function () { check() }, disabled: disabled }),
+            h(Btn, {
+              label: busy === 'save' ? t('vault.saving') : t('vault.save'),
+              primary: true,
+              onClick: save,
+              disabled: disabled || String(input || '').trim() === ''
+            })
+          ),
+          error ? h('div', { className: 'oke-error', role: 'alert' },
+            h('span', { className: 'oke-error-text' }, error)) : null,
+          msg ? h('div', { className: 'oke-msg', role: 'status' }, msg) : null,
+          h(VaultReport, { report: report, t: t })
+        )
       }
 
       function SettingsPage(props) {
@@ -1786,6 +2028,7 @@
         }
 
         if (form) {
+          children.push(h(VaultBlock, { key: 'vault', snap: snap, t: t, saving: saving }))
           children.push(h('div', { key: 'groups', className: 'oke-stack' },
             GROUPS.map(function (group) {
               return h('section', { className: 'oke-group', key: group.id },
@@ -1861,6 +2104,10 @@
           } catch (error) { /* service not mounted */ }
           return ctx[name]
         }
+
+        // 设置页的知识库目录选择器需要 uiWorkspace（可能比本插件晚挂载，所以存 ctx、点击时再查）。
+        pluginCtx = ctx
+        addCleanup(function () { if (pluginCtx === ctx) pluginCtx = null })
 
         var locale = registry('locale')
         if (locale && typeof locale.register === 'function' && typeof locale.bind === 'function') {

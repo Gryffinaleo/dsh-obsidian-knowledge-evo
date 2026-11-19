@@ -14,6 +14,8 @@ import {
   ROUTE_MODELS,
   ROUTE_SETTINGS,
   ROUTE_STATE,
+  ROUTE_VAULT_CHECK,
+  ROUTE_VAULT_SET,
   buildSnapshot,
   readMetrics,
   registerUiRoutes,
@@ -262,7 +264,7 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
       'mineruTokenExpiresAt', 'mineruTokenExpiresEstimated', 'mineruTokenFingerprint',
       'mineruTokenSetAt',
       'ocrDpi', 'ocrEnabled', 'ocrModel', 'ocrProvider', 'ocrStallTimeoutMs',
-      'ocrTimeoutMs', 'ollamaBaseUrl', 'pythonExe', 'vaultPath', 'zoteroDataDir',
+      'ocrTimeoutMs', 'ollamaBaseUrl', 'pythonExe', 'vaultPath', 'vaultPathSource', 'zoteroDataDir',
     ])
     assert.equal(snapshot.settings.mineruApiTokenSet, false)
     assert.equal(snapshot.settings.ocrProvider, 'auto')
@@ -428,7 +430,7 @@ test('metrics 采样：60 秒节流、超过 2000 行截断、坏行跳过', () 
   }
 })
 
-test('registerUiRoutes：注册 4 条 POST 路由，信封与动作语义正确', async () => {
+test('registerUiRoutes：注册 6 条 POST 路由，信封与动作语义正确', async () => {
   const fixture = seedLibrary()
   try {
     const controller = controllerFor(fixture)
@@ -459,8 +461,8 @@ test('registerUiRoutes：注册 4 条 POST 路由，信封与动作语义正确'
 
     const cleanup = registerUiRoutes(controller, ctx)
     assert.equal(injectCalls, 1)
-    assert.equal(routes.length, 4)
-    assert.deepEqual(routes.map(route => route.path).sort(), [ROUTE_ACT, ROUTE_MODELS, ROUTE_SETTINGS, ROUTE_STATE])
+    assert.equal(routes.length, 6)
+    assert.deepEqual(routes.map(route => route.path).sort(), [ROUTE_ACT, ROUTE_MODELS, ROUTE_SETTINGS, ROUTE_STATE, ROUTE_VAULT_CHECK, ROUTE_VAULT_SET])
     for (const route of routes) {
       assert.deepEqual(route.methods, ['POST'])
       assert.equal(route.requestBody, 'buffered')
@@ -512,6 +514,29 @@ test('registerUiRoutes：注册 4 条 POST 路由，信封与动作语义正确'
     const badSettingsEnvelope = await badSettings.json()
     assert.equal(badSettingsEnvelope.ok, false)
     assert.equal(badSettingsEnvelope.error.code, 'bad-request')
+
+    // vault-check：候选目录不是完整 Obsidian 库 → 返回逐项报告（ok:false），但不写任何文件
+    const vaultCheck = await routeFor(ROUTE_VAULT_CHECK).fetch({ json: async () => ({ path: fixture.vault }) })
+    const vaultCheckEnvelope = await vaultCheck.json()
+    assert.equal(vaultCheckEnvelope.ok, true)
+    assert.equal(vaultCheckEnvelope.value.ok, false)
+    assert.equal(vaultCheckEnvelope.value.path, fixture.vault)
+    assert.ok(Array.isArray(vaultCheckEnvelope.value.checks))
+    assert.ok(vaultCheckEnvelope.value.checks.some(item => item.id === 'obsidian' && item.level === 'error'))
+    assert.ok(vaultCheckEnvelope.value.checks.some(item => item.id === 'index'))
+
+    // vault-set：检测未通过 → saved:false，不写覆盖文件
+    const vaultSet = await routeFor(ROUTE_VAULT_SET).fetch({ json: async () => ({ path: fixture.vault }) })
+    const vaultSetEnvelope = await vaultSet.json()
+    assert.equal(vaultSetEnvelope.ok, true)
+    assert.equal(vaultSetEnvelope.value.saved, false)
+    assert.equal(Object.prototype.hasOwnProperty.call(readSettingsOverride(fixture.libraryDir), 'vaultPath'), false)
+
+    // vault-set：空路径 → bad-request
+    const vaultBad = await routeFor(ROUTE_VAULT_SET).fetch({ json: async () => ({ path: '   ' }) })
+    const vaultBadEnvelope = await vaultBad.json()
+    assert.equal(vaultBadEnvelope.ok, false)
+    assert.equal(vaultBadEnvelope.error.code, 'bad-request')
 
     // models：Ollama 不可用 → 空数组
     const modelsResponse = await routeFor(ROUTE_MODELS).fetch({})

@@ -1,5 +1,27 @@
 # CHANGELOG
 
+## 2.2.21 — /obsidian 不再改写用户原话；设置页可选库并检测完整性（2026-11-19）
+
+### 修复：`/obsidian <问题>` 看起来像改写了用户提示词
+- 旧实现把「文献库问答协议」和用户问题拼进同一条 `source.kind: 'user'` 消息，界面上看起来就是用户自己的提示词被改写、被加了一堆前置说明。
+- 现在拆成两条消息：协议以 `source.kind: 'obsidian-library-qa'` 投递（客户端按非 user 来源渲染成可折叠的「注入上下文」行，与 DSH 自己的 agent-instructions / plan-mode 通知同一机制），用户原话原样、单独作为 `source.kind: 'user'` 消息。
+- 协议优先用 `agent.inject` 投递（下一步生效、不额外唤醒），命令处理器拿到的 agent 没有 `inject` 时退化为 `steer`，顺序仍是协议在前、原话在后。
+
+### 新增：插件设置页手动选择知识库 + 完整性检测（跨工作区可用）
+- 新增 `src/library/vault-check.ts`：用户在设置页指定 Obsidian 库目录时，像 Zotero 校验数据目录一样逐项检测——
+  目录存在/可读、`.obsidian/` 库标志、`00Projects/01Knowledge/02Literature/03Reference/04Embedded-vector` 骨架、
+  `02Literature` 镜像笔记数、`03Reference/library.bib` 条目数、`.dsh/runtime/library` 运行期状态、
+  向量索引一致性（meta 模型/维度/块数、`vectors.f32` 字节数、`chunks.jsonl`、与当前嵌入模型是否匹配）、
+  写权限、磁盘剩余空间、Zotero 数据目录。结果分 `ok / warn / error`，error 阻断保存。
+- host 新增两条路由：`vault-check`（只读检测）与 `vault-set`（先检测、通过后写进当前库的 `settings-ui.json`）。
+- 设置页新增「知识库位置」区块：目录选择器（`uiWorkspace.pickDirectory`，界面没有选择器时提示手输绝对路径）、
+  「检测完整性」（逐项报告）、「保存并应用」（检测不通过拒绝保存；保存后提示重新加载插件生效）。
+- 换库后插件重新加载即用新库初始化；库路径解析顺序仍是 配置 > 界面覆盖 > `DSH_KNOWLEDGE_VAULT` > 自动发现，
+  全部落在绝对路径上，**与会话当前工作目录无关**，所以其它工作区里的会话照样调用同一个从 Zotero 建的知识库。
+
+### 工程
+- 新增 `tests/vault-check.test.mjs`（完整库/普通文件夹/缺目录/索引不一致/模型不匹配/相对路径/Zotero 缺目录）与路由级断言；测试 292 全绿；版本 2.2.21。
+
 ## 2.2.20 — 统一文献库问答入口：删除 /obsidian-qa，只保留 /obsidian（2026-11-13）
 
 ### 变更：一个命令，不再两套

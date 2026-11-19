@@ -5,9 +5,9 @@
 **DeepSeek Harness 插件：把 Zotero 文献库和项目日志，编译成一座会自我进化的 Obsidian 知识库。本地向量检索、本地 OCR、本地嵌入，零云端依赖。**
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.2.20-0e7490.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.2.21-0e7490.svg?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-DeepSeek%20Harness%20Desktop-4c1d95.svg?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
-[![Tests](https://img.shields.io/badge/tests-285%20passing-16a34a.svg?style=flat-square)](tests)
+[![Tests](https://img.shields.io/badge/tests-292%20passing-16a34a.svg?style=flat-square)](tests)
 
 </div>
 

@@ -33,6 +33,8 @@ ctx.inject(['connection'], c => {
 | `/api/obsidian-knowledge-evo/state` | `{}` | `Snapshot` |
 | `/api/obsidian-knowledge-evo/act` | `{ action: 'sync' \| 'index' \| 'start' \| 'pause' \| 'resume' \| 'stop' \| 'mineruFallback' \| 'mineruTest', useLocalOcr?: boolean }` | `{ message: string }` |
 | `/api/obsidian-knowledge-evo/settings` | `{ patch: Record<string, unknown> }` | `Settings` |
+| `/api/obsidian-knowledge-evo/vault-check` | `{ path?: string }`（省略 = 检测当前生效库） | `VaultReport`（只读检测，不落盘） |
+| `/api/obsidian-knowledge-evo/vault-set` | `{ path: string }` | `{ saved: boolean, restartRequired: boolean, report: VaultReport, vaultPath: string, source?: string }` |
 | `/api/obsidian-knowledge-evo/models` | `{}` | `{ vision: string[]; embedding: string[] }` |
 
 `act` 的语义：
@@ -199,9 +201,15 @@ ctx.inject(['connection'], c => {
   "mineruTokenSetAt": "2026-11-07T08:46:00.000Z", // 只读：服务端保存 Token 的时间
   "mineruTokenExpiresAt": null,          // 只读：JWT exp 或保存时间 + 90 天估算
   "mineruTokenExpiresEstimated": false,  // 只读：true = 按 90 天有效期估算
-  "mineruTokenFingerprint": "ab12cd34ef56"
+  "mineruTokenFingerprint": "ab12cd34ef56",
+  "vaultPathSource": "settings-ui"        // 只读：config | settings-ui | detected | env | none
 }
 ```
+
+`vaultPath` 决定插件把镜像/索引/运行期状态放在哪个 Obsidian 库，解析优先级见下；它总是按绝对路径使用，
+与会话当前工作目录无关（所以在任何工作区里都能调用同一个库）。设置页通过 `vault-check` / `vault-set` 修改：
+检测报告里 `level: 'error'` 的项会阻止保存；保存写进**当前生效库**的 `settings-ui.json` 的 `vaultPath`，
+插件重新加载（或重启 DSH）后生效。
 
 `mineruApiToken` **不在此回显**：保存时通过 `settings.patch.mineruApiToken` 传新 Token（非空覆盖），
 传空串表示清除；视图只返回 `mineruApiTokenSet / mineruTokenSetAt / mineruTokenExpiresAt / mineruTokenExpiresEstimated / mineruTokenFingerprint`。
@@ -214,6 +222,28 @@ python 子进程这么久没有任何输出就杀掉本次运行、继续下一�
 `settings` 路由保存到 `.dsh/runtime/library/settings-ui.json`（只存被改过的键）。
 `resolveLibrarySettings` 的优先级：`platformConfig` 里显式给的值 > `settings-ui.json` > `DSH_KNOWLEDGE_VAULT` 等环境变量 > 自动发现 > 默认值。
 保存后 `settings.ui` 里的值立即生效（controller 每次用到时重读，不需要重启）。
+
+## VaultReport（知识库完整性检测）
+
+```jsonc
+{
+  "path": "E:\\Obsidian-Database",       // 规范化后的绝对路径
+  "ok": true,                            // = 没有任何 level:'error' 的检查项
+  "summary": { "ok": 12, "warn": 1, "error": 0 },
+  "checks": [
+    { "id": "path",     "level": "ok",   "label": "目录存在",       "detail": "E:\\Obsidian-Database" },
+    { "id": "obsidian", "level": "ok",   "label": "Obsidian 库标志", "detail": ".obsidian/ 存在（app.json）" },
+    { "id": "skeleton", "level": "warn", "label": "目录骨架",       "detail": "缺少 03Reference（首次使用可忽略）" },
+    { "id": "index",    "level": "error","label": "向量索引",       "detail": "vectors.f32 大小与 count × dim 不一致（可能写入未完成）" }
+  ],
+  "stats": { "literatureNotes": 412, "knowledgeNotes": 3, "projectNotes": 8, "bibEntries": 400, "runtimeState": true, "indexedDocs": 417 },
+  "index": { "name": "bge-m3-latest-1024", "model": "bge-m3:latest", "dim": 1024, "count": 42000, "bytes": 172032000, "hasChunks": true, "indexes": 1 }
+}
+```
+
+检查项 id：`path`、`exists`、`obsidian`、`skeleton`、`literature`、`bib`、`runtime`、`state`、`index`、`writable`、`disk`、`zotero`。
+`error` 阻断保存；`warn` 允许保存但界面展示提醒。相对路径可检测，但会多一条「建议改绝对路径」的 warn
+（相对路径在不同工作区会解析到不同目录）。
 
 ## client 侧要求
 

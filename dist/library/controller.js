@@ -1262,28 +1262,29 @@ function safeGet(ctx, name) {
 }
 
 /**
- * 把 `/obsidian <自由问题>` 变成一条真正会进入模型上下文的 user 消息。
+ * 把 `/obsidian <自由问题>` 拆成两条消息：问答协议（注入上下文）+ 用户原话。
  *
  * 命令处理器的返回值只是「直接面向用户的命令结果」，**不会**成为模型消息；
- * 所以用户输入问题后，必须由命令自己把问题作为 user 消息投递给接收命令的
- * agent（`agent.steer(...)`），模型才会看到并回答。旧实现把问题当成
- * `/obsidian search` 在本地检索一遍、只把命中的原始片段当命令结果打出来，
- * 模型什么也没收到，表现就是「智能体识别不到这个问题、也无法回答」。
+ * 所以 `/obsidian <问题>` 必须由命令自己把问题投递给接收命令的 agent
+ * （`agent.steer(...)`），模型才会看到并回答。
  *
- * @param {string} question 用户在 `/obsidian ` 后面输入的问题
- * @returns {{id:string, role:'user', content:Array<{type:'text', text:string}>, source:{kind:'user'}}}
+ * 协议不能拼进用户原话里：那样界面上看起来就像用户自己的提示词被改写了。
+ * 协议改用非 `user` 来源的 user 消息（`source.kind: 'obsidian-library-qa'`），
+ * 客户端把它渲染成可折叠的「注入上下文」行（与 DSH 自己的 agent-instructions /
+ * plan-mode 通知同一机制）；用户原话原样、单独作为 `source.kind: 'user'` 消息。
+ *
+ * @returns {{id:string, role:'user', content:Array<{type:'text', text:string}>, source:{kind:string}}}
  */
-export function obsidianQuestionMessage(question) {
-  const text = String(question ?? '').trim()
+export function obsidianProtocolMessage() {
   return {
     id: randomUUID(),
     role: 'user',
     content: [{
       type: 'text',
-      // 这里内联原来 /obsidian-qa 技能里的问答协议：文献库问答已统一到
-      // `/obsidian <问题>` 一条命令，不再单独维护一个同名技能。
+      // 原 /obsidian-qa 技能里的问答协议：文献库问答已统一到 `/obsidian <问题>`
+      // 一条命令，不再单独维护一个同名技能。
       text: [
-        '请只依据本地 Obsidian 文献库回答下面的问题（/obsidian 文献库问答）。',
+        '以下为 /obsidian 文献库问答协议（系统注入的上下文，不是用户提问；用户的问题在紧随其后的消息里）。',
         '',
         '做法：',
         '1. 先 lit_search(用用户原话, top=8)；不理想最多换 3 个角度（英文术语、同义词、论文里的常见表述），每次检索约 5–15 秒，不要连刷。',
@@ -1295,11 +1296,24 @@ export function obsidianQuestionMessage(question) {
         '- 没检索到就写“库里没找到”，并列试过的关键词；绝不编造页码、引文、作者、年份。',
         '- 不要为回答问题触发 lit_index / lit_sync / lit_resume 这类重活，除非用户明确要求。',
         '- 用用户的语言回答；默认 250–500 字，用户要综述/对比表再展开。',
-        '- 如果只发了命令没有具体问题，追问“想问库里的什么？”，不要自行选主题作答。',
-        '',
-        '问题：' + text,
       ].join('\n'),
     }],
+    // 非 user 来源 → 客户端渲染成可折叠的「注入上下文」行，不冒充用户原话。
+    source: { kind: 'obsidian-library-qa' },
+  }
+}
+
+/**
+ * 用户原话：原样投递，不做任何改写（界面上显示的就是用户输入的那句话）。
+ *
+ * @param {string} question 用户在 `/obsidian ` 后面输入的问题
+ * @returns {{id:string, role:'user', content:Array<{type:'text', text:string}>, source:{kind:'user'}}}
+ */
+export function obsidianQuestionMessage(question) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: String(question ?? '').trim() }],
     source: { kind: 'user' },
   }
 }
@@ -1375,6 +1389,11 @@ async function runSubcommand(controller, sub, arg, raw = '', invocation = null) 
         }
       }
       try {
+        // 协议走「注入上下文」消息（客户端渲染成可折叠的 context 行）；
+        // 用户原话原样单独作为 user 消息投递，界面上不会被改写。
+        const protocol = obsidianProtocolMessage()
+        if (typeof agent.inject === 'function') agent.inject(protocol)
+        else agent.steer(protocol)
         agent.steer(obsidianQuestionMessage(raw))
       } catch (error) {
         return { kind: 'error', text: '问题转交模型失败：' + String(error?.message || error) }

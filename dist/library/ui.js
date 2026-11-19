@@ -11,7 +11,8 @@
  * @module dsh-obsidian-knowledge-evo/library/ui
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
+import { inspectVault } from './vault-check.js'
 import { activeIndex, listIndexes, readDocs } from './index-store.js'
 import { describeLock, isLockStale, readLock } from './lock.js'
 import { countOcrCachePages, ocrSummary } from './ocr-stats.js'
@@ -35,6 +36,10 @@ export const ROUTE_STATE = ROUTE_PREFIX + '/state'
 export const ROUTE_ACT = ROUTE_PREFIX + '/act'
 export const ROUTE_SETTINGS = ROUTE_PREFIX + '/settings'
 export const ROUTE_MODELS = ROUTE_PREFIX + '/models'
+/** 知识库位置：检测候选目录是否是一个完整可用的库。 */
+export const ROUTE_VAULT_CHECK = ROUTE_PREFIX + '/vault-check'
+/** 知识库位置：先检测再保存（写进当前库的 settings-ui.json，重启插件后生效）。 */
+export const ROUTE_VAULT_SET = ROUTE_PREFIX + '/vault-set'
 
 /** 趋势采样：最多每 60 秒一条，文件保留最近 2000 行，接口最多返回最近 180 个点。 */
 export const TREND_INTERVAL_MS = 60000
@@ -153,6 +158,8 @@ export function settingsView(settings) {
   // MinerU Token 永不明文回显：只告诉界面"是否已配置"和可解析的到期时间。
   const token = String(source.mineruApiToken || '').trim()
   const expiry = tokenExpiryView(token, source.mineruTokenSetAt)
+  // 库路径来自哪一层（config / settings-ui / detected / env），界面据此提示"覆盖是否生效"。
+  out.vaultPathSource = typeof source.vaultPathSource === 'string' ? source.vaultPathSource : 'none'
   out.mineruApiTokenSet = Boolean(token)
   out.mineruTokenSetAt = typeof source.mineruTokenSetAt === 'string' ? source.mineruTokenSetAt : ''
   out.mineruTokenExpiresAt = expiry.at
@@ -943,9 +950,54 @@ async function handleSettings(controller, req) {
   return okEnvelope(settingsView(currentSettingsOf(controller)))
 }
 
+/**
+ * 检测候选库目录：默认检测当前生效的库（body.path 为空时）。
+ * 只读检查，不落盘、不改任何设置。
+ */
+async function handleVaultCheck(controller, req) {
+  const body = await readRequestBody(req)
+  const settings = currentSettingsOf(controller)
+  const candidate = typeof body.path === 'string' && body.path.trim()
+    ? body.path.trim()
+    : String(controller?.vaultPath || settings.vaultPath || '')
+  return okEnvelope(inspectVault(candidate, {
+    zoteroDataDir: settings.zoteroDataDir,
+    embedModel: settings.embedModel,
+  }))
+}
+
+/**
+ * 检测通过后保存库位置：写进**当前生效库**的 `settings-ui.json` 的 vaultPath。
+ * 解析优先级里 config 高于界面覆盖，所以来源是 config 时明确拒绝，不假装保存成功。
+ * 保存后需要重新加载插件（或重启 DSH）才会用新库初始化。
+ */
+async function handleVaultSet(controller, req) {
+  const body = await readRequestBody(req)
+  const target = typeof body.path === 'string' ? body.path.trim() : ''
+  if (!target) return failEnvelope('bad-request', 'path 必须是非空字符串')
+  const settings = currentSettingsOf(controller)
+  const report = inspectVault(target, {
+    zoteroDataDir: settings.zoteroDataDir,
+    embedModel: settings.embedModel,
+  })
+  if (!report.ok) return okEnvelope({ saved: false, restartRequired: false, report, vaultPath: report.path })
+  const current = String(controller?.vaultPath || settings.vaultPath || '')
+  const samePath = current !== '' && resolve(current) === resolve(report.path)
+  if (samePath) return okEnvelope({ saved: true, restartRequired: false, report, vaultPath: report.path, source: settings.vaultPathSource })
+  if (settings.vaultPathSource === 'config') {
+    return failEnvelope('config-wins',
+      '库路径来自插件配置文件（vaultPath 字段），界面覆盖不会生效：请到插件配置里改，或先清空配置里的 vaultPath。')
+  }
+  try {
+    writeSettingsOverride(controller?.libraryDir, { vaultPath: report.path })
+  } catch (error) {
+    return failEnvelope('io', '保存知识库路径失败：' + errorText(error))
+  }
+  return okEnvelope({ saved: true, restartRequired: true, report, vaultPath: report.path, source: 'settings-ui' })
+}
+
 /** 包一层 try/catch：任何路由异常都回 {ok:false} 信封，不让 host 500。 */
-function safeHandler(handler) {
-  return async req => {
+function safeHandler(handler) {  return async req => {
     try {
       return await handler(req)
     } catch (error) {
@@ -977,7 +1029,7 @@ function writeUiReadyMarker(controller) {
       at: new Date().toISOString(),
       routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
       pid: process.pid,
-      build: '2.2.20-ui',
+      build: '2.2.21-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由
@@ -1003,6 +1055,8 @@ export function registerUiRoutes(controller, ctx) {
   const stateHandler = safeHandler(async () => okEnvelope(await buildSnapshot(controller, { ctx })))
   const actHandler = safeHandler(req => handleAct(controller, req))
   const settingsHandler = safeHandler(req => handleSettings(controller, req))
+  const vaultCheckHandler = safeHandler(req => handleVaultCheck(controller, req))
+  const vaultSetHandler = safeHandler(req => handleVaultSet(controller, req))
   const modelsHandler = safeHandler(async () => okEnvelope(await cachedModels(currentSettingsOf(controller))))
 
   const mount = (injected, connection, path, handler, label) => {
@@ -1028,6 +1082,8 @@ export function registerUiRoutes(controller, ctx) {
       mount(c, connection, ROUTE_ACT, actHandler, 'obsidian-knowledge-evo: act route')
       mount(c, connection, ROUTE_SETTINGS, settingsHandler, 'obsidian-knowledge-evo: settings route')
       mount(c, connection, ROUTE_MODELS, modelsHandler, 'obsidian-knowledge-evo: models route')
+      mount(c, connection, ROUTE_VAULT_CHECK, vaultCheckHandler, 'obsidian-knowledge-evo: vault-check route')
+      mount(c, connection, ROUTE_VAULT_SET, vaultSetHandler, 'obsidian-knowledge-evo: vault-set route')
       // 落地标记：装完没重启、或路由因故没挂上时，排查只看这一个文件就够。
       // 只有真的挂到了路由才写，避免"看起来已就绪"的假象。
       if (disposers.length > 0) writeUiReadyMarker(controller)

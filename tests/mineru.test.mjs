@@ -478,27 +478,35 @@ test('面板视图：MinerU 额度与待确认气泡字段（绝不含 Token）'
   }
 })
 
-test('/obsidian <问题>：转成真正的 user 消息交给模型，而不是只做本地检索', async () => {
-  const { obsidianQuestionMessage } = await import('../dist/library/controller.js')
-  // 命令处理器返回的文本不会进入模型上下文；问题必须由 agent.steer 以 user 消息投递。
-  const message = obsidianQuestionMessage('  我库里哪篇讲了海杂波建模？ ')
-  assert.equal(message.role, 'user')
-  assert.equal(message.source.kind, 'user')
-  assert.equal(typeof message.id, 'string')
-  assert.ok(message.id.length >= 8)
-  assert.equal(message.content.length, 1)
-  assert.equal(message.content[0].type, 'text')
-  assert.match(message.content[0].text, /lit_search/)
+test('/obsidian <问题>：协议走注入上下文消息，用户原话单独原样投递', async () => {
+  const { obsidianProtocolMessage, obsidianQuestionMessage } = await import('../dist/library/controller.js')
+  // 命令处理器返回的文本不会进入模型上下文；协议与用户原话必须分两条消息投递，
+  // 否则界面上看起来就是用户自己的提示词被改写了。
+  const protocol = obsidianProtocolMessage()
+  assert.equal(protocol.role, 'user')
+  // 非 user 来源 → 客户端渲染成可折叠的「注入上下文」行，而不是用户气泡。
+  assert.notEqual(protocol.source.kind, 'user')
+  assert.equal(typeof protocol.id, 'string')
+  assert.ok(protocol.id.length >= 8)
+  assert.equal(protocol.content.length, 1)
+  assert.equal(protocol.content[0].type, 'text')
+  assert.match(protocol.content[0].text, /lit_search/)
   // 原 /obsidian-qa 技能的问答协议已内联到这里（命令统一为 /obsidian）。
-  assert.match(message.content[0].text, /库里没找到/)
-  assert.match(message.content[0].text, /不.*编造|绝不编造/)
-  assert.match(message.content[0].text, /citation|citekey/)
-  assert.match(message.content[0].text, /我库里哪篇讲了海杂波建模？$/)
+  assert.match(protocol.content[0].text, /库里没找到/)
+  assert.match(protocol.content[0].text, /不.*编造|绝不编造/)
+  assert.match(protocol.content[0].text, /citation|citekey/)
+
+  const question = obsidianQuestionMessage('  我库里哪篇讲了海杂波建模？ ')
+  assert.equal(question.role, 'user')
+  assert.equal(question.source.kind, 'user')
+  assert.notEqual(question.id, protocol.id)
+  // 用户原话逐字保留：不能被协议改写、加前缀或加后缀。
+  assert.deepEqual(question.content, [{ type: 'text', text: '我库里哪篇讲了海杂波建模？' }])
   // 空问题也要能安全构造（命令层会先拦空输入，这里只保证不抛）。
-  assert.equal(obsidianQuestionMessage(undefined).role, 'user')
+  assert.equal(obsidianQuestionMessage(undefined).content[0].text, '')
 })
 
-test('/obsidian 命令：自由问题经 agent.steer 投递；子命令不投递；无 agent 上下文时明确报错', async () => {
+test('/obsidian 命令：协议经 agent.inject 注入、原话经 steer 投递；子命令不投递；无 agent 上下文时明确报错', async () => {
   const { createLibraryController, registerLibrary } = await import('../dist/library/controller.js')
   const registered = []
   const commandsService = { register(definition) { registered.push(definition); return () => {} } }
@@ -521,19 +529,43 @@ test('/obsidian 命令：自由问题经 agent.steer 投递；子命令不投递
     const command = registered.find(item => item.name === 'obsidian')
     assert.ok(command, '应注册 /obsidian 命令')
     const steered = []
+    const injected = []
     const result = await command.handler({
-      agent: { steer(message) { steered.push(message) } },
+      agent: {
+        steer(message) { steered.push(message) },
+        inject(message) { injected.push(message) },
+      },
       rawInput: ' 我库里哪篇讲了海杂波？ ',
       signal: new AbortController().signal,
     })
     assert.equal(result.kind, 'success')
+    // 协议：agent.inject 投递，非 user 来源（客户端渲染成可折叠的注入上下文行）。
+    assert.equal(injected.length, 1)
+    assert.notEqual(injected[0].source.kind, 'user')
+    assert.match(injected[0].content[0].text, /lit_search/)
+    // 用户原话：单独一条 user 消息，逐字保留（不加协议、不改写）。
     assert.equal(steered.length, 1)
     assert.equal(steered[0].role, 'user')
     assert.equal(steered[0].source.kind, 'user')
-    assert.match(steered[0].content[0].text, /海杂波/)
+    assert.equal(steered[0].content[0].text, '我库里哪篇讲了海杂波？')
+    // 没有 inject 的旧 agent：协议退化为 steer 投递，顺序仍是协议在前、原话在后。
+    const fallbackSteered = []
+    const fallback = await command.handler({
+      agent: { steer(message) { fallbackSteered.push(message) } },
+      rawInput: '合成孔径雷达回波怎么建模？',
+      signal: new AbortController().signal,
+    })
+    assert.equal(fallback.kind, 'success')
+    assert.equal(fallbackSteered.length, 2)
+    assert.equal(fallbackSteered[0].source.kind, 'obsidian-library-qa')
+    assert.equal(fallbackSteered[1].source.kind, 'user')
+    assert.equal(fallbackSteered[1].content[0].text, '合成孔径雷达回波怎么建模？')
     // 子命令（如 status）走命令结果，不往模型里塞用户消息。
     const status = await command.handler({
-      agent: { steer() { throw new Error('status 不该 steer') } },
+      agent: {
+        steer() { throw new Error('status 不该 steer') },
+        inject() { throw new Error('status 不该 inject') },
+      },
       rawInput: 'status',
       signal: new AbortController().signal,
     })
