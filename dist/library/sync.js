@@ -15,6 +15,7 @@
  *
  * @module dsh-obsidian-knowledge-evo/library/sync
  */
+import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
@@ -41,6 +42,161 @@ export function parseCitekey(extra) {
   // 半角与全角冒号都认：手动补 citekey 时很容易打成中文冒号。
   const match = /citation\s*key\s*[:：]\s*([^\s,;，；]+)/i.exec(String(extra ?? ''))
   return match ? match[1] : ''
+}
+
+/** 03Reference 下由插件维护的 BibTeX 文件；其它 `*.bib` 一律不碰。 */
+export const BIB_FILENAME = 'library.bib'
+/** dsh-zotero library 服务单次导出的 ref 上限（默认 maxExportRefs=50）。 */
+export const BIB_MAX_REFS_PER_CALL = 50
+
+/**
+ * 条目指纹：引用集 + citekey/标题/年份/来源/类型。用来判断"这轮同步要不要
+ * 重新导出 bib"，避免每个文件事件都跑一遍 translator 导出。
+ * @param {Array<object|string>} rows 条目行，或已经拼好的指纹字符串
+ * @returns {string} sha1
+ */
+export function bibRefsFingerprint(rows) {
+  const list = (Array.isArray(rows) ? rows : [])
+    .map(row => {
+      if (typeof row === 'string') return row
+      if (!row || typeof row !== 'object') return ''
+      return [row.ref, row.citekey, row.title, row.year, row.venue, row.itemType]
+        .map(value => String(value ?? '').trim())
+        .join('|')
+    })
+    .filter(Boolean)
+    .sort()
+  return createHash('sha1').update(list.join('\n')).digest('hex')
+}
+
+/** 合并分批导出的 BibTeX 正文（批与批之间空一行）。 */
+export function mergeBibBatches(texts) {
+  const parts = (Array.isArray(texts) ? texts : [])
+    .map(text => String(text ?? '').trim())
+    .filter(Boolean)
+  return parts.length > 0 ? parts.join('\n\n') + '\n' : ''
+}
+
+/** 一段 BibTeX 正文里的条目键集合（`@article{key,`）。 */
+export function bibEntryKeys(text) {
+  const keys = new Set()
+  const pattern = /^[ \t]*@[A-Za-z]+[ \t]*\{[ \t]*([^,\s{}]+)[ \t]*,/gm
+  let match
+  while ((match = pattern.exec(String(text ?? ''))) !== null) keys.add(match[1])
+  return keys
+}
+
+/**
+ * 原子写 `03Reference/library.bib`：内容没变就不动 mtime。
+ * @returns {{path:string, changed:boolean, entries:number, bytes:number}}
+ */
+export function writeBibtexToVault(vault, text) {
+  const body = String(text ?? '')
+  const relPath = '03Reference/' + BIB_FILENAME
+  const abs = join(vault, relPath)
+  const entries = bibEntryKeys(body).size
+  const bytes = Buffer.byteLength(body, 'utf8')
+  let previous = null
+  try {
+    previous = readIfExists(abs)
+  } catch {
+    previous = null
+  }
+  if (previous === body) return { path: relPath, changed: false, entries, bytes }
+  mkdirSync(dirname(abs), { recursive: true })
+  const tmp = abs + '.tmp'
+  writeFileSync(tmp, body, 'utf8')
+  renameSync(tmp, abs)
+  return { path: relPath, changed: true, entries, bytes }
+}
+
+/**
+ * 导出并写入 `03Reference/library.bib`（同步流程末尾调用）。
+ *
+ * 失败只返回 `{ok:false, skipped, error}`，绝不抛：bib 是附加产物，不能把镜像
+ * 同步连坐成失败。指纹未变且文件在时直接跳过（除非 force）。
+ *
+ * @param {{reader:object, vault:string, refs:string[], fingerprint:string, previous?:object, force?:boolean, docs?:object, logger?:object, now?:Date}} input
+ * @returns {Promise<object>} 供 state.bib / 面板展示的摘要
+ */
+export async function syncBibtex(input) {
+  const { reader, vault, refs, fingerprint, previous, force = false, docs = {}, logger, now = new Date() } = input
+  const relPath = '03Reference/' + BIB_FILENAME
+  const list = (Array.isArray(refs) ? refs : []).filter(ref => typeof ref === 'string' && ref.trim())
+  const prev = previous && typeof previous === 'object' ? previous : {}
+  const abs = join(vault, relPath)
+  const existing = (() => {
+    try {
+      return readIfExists(abs)
+    } catch {
+      return null
+    }
+  })()
+  if (!force && existing !== null && prev.refsHash === fingerprint && Number(prev.entries) > 0) {
+    return {
+      ok: true,
+      path: relPath,
+      entries: Number(prev.entries),
+      refs: list.length,
+      bytes: Number(prev.bytes) || Buffer.byteLength(existing, 'utf8'),
+      refsHash: fingerprint,
+      updatedAt: prev.updatedAt ?? '',
+      skipped: 'unchanged',
+    }
+  }
+  if (!reader || typeof reader.exportBibtex !== 'function') {
+    return { ok: false, path: relPath, refs: list.length, skipped: 'unsupported', error: '当前 dsh-zotero 版本不提供 BibTeX 导出' }
+  }
+  if (list.length === 0) {
+    return { ok: false, path: relPath, refs: 0, skipped: 'empty', error: '没有可导出的条目' }
+  }
+  let exported
+  try {
+    exported = await reader.exportBibtex(list, { batchSize: BIB_MAX_REFS_PER_CALL })
+  } catch (error) {
+    const message = String(error?.message || error)
+    if (logger) logger.warn?.('[library] BibTeX 导出失败：' + message)
+    return { ok: false, path: relPath, refs: list.length, skipped: 'error', error: message }
+  }
+  if (exported?.unsupported) {
+    return { ok: false, path: relPath, refs: list.length, skipped: 'unsupported', error: '当前 dsh-zotero 版本不提供 BibTeX 导出' }
+  }
+  const text = mergeBibBatches([exported?.text])
+  if (!text) {
+    return { ok: false, path: relPath, refs: list.length, skipped: 'empty', error: 'BibTeX 导出结果为空' }
+  }
+  const keys = bibEntryKeys(text)
+  // 笔记里已有 citekey 但 bib 里找不到：多半是没装/没启用 Better BibTeX，
+  // 键由 Zotero 现场生成。只报数量提醒，不阻断。
+  const citekeys = new Set(Object.values(docs ?? {})
+    .map(record => String(record?.citekey ?? '').trim())
+    .filter(Boolean))
+  let missingCites = 0
+  for (const key of citekeys) if (!keys.has(key)) missingCites += 1
+  const header = [
+    '% BibTeX 由 dsh-obsidian-knowledge-evo 从 Zotero 自动导出，请勿手工编辑。',
+    '% ' + now.toISOString() + ' · ' + keys.size + ' 条 · refs ' + list.length,
+    '',
+  ].join('\n')
+  try {
+    const written = writeBibtexToVault(vault, header + text)
+    return {
+      ok: true,
+      path: relPath,
+      entries: written.entries,
+      refs: list.length,
+      bytes: written.bytes,
+      refsHash: fingerprint,
+      updatedAt: now.toISOString(),
+      batches: Number(exported?.batches) || 0,
+      missingCites,
+      changed: written.changed,
+    }
+  } catch (error) {
+    const message = String(error?.message || error)
+    if (logger) logger.warn?.('[library] BibTeX 写入失败：' + message)
+    return { ok: false, path: relPath, refs: list.length, skipped: 'io', error: message }
+  }
 }
 
 /** 图书类进 01Knowledge，其余进 02Literature。 */
@@ -561,8 +717,11 @@ export function previousRecordFor(docs, itemKey, mainKey = '') {
 export async function syncLibrary(input) {
   const { reader, settings, vault, state, libraryDir, pythonExe, onProgress, shouldStop, logger, dryRun = false, force = false, writeState, replaceDocs, mergeDocs, indexRecords = {}, mirrorItemImpl = mirrorItem } = input
   const started = Date.now()
-  const summary = { total: 0, mirrored: 0, unchanged: 0, skipped: 0, skippedNoPdf: 0, trashed: 0, failed: 0, errors: [], docs: {}, seconds: 0 }
+  const summary = { total: 0, mirrored: 0, unchanged: 0, skipped: 0, skippedNoPdf: 0, trashed: 0, failed: 0, errors: [], docs: {}, bib: null, seconds: 0 }
   const live = new Set()
+  // BibTeX 导出用：条目 ref + 指纹要素（citekey/标题/年份/来源/类型）。
+  const bibRefs = []
+  const bibRows = []
   let offset = 0
   const PAGE = 100
   // 集合树整轮缓存一次：条目详情里的 collections 只有名字，需要路径才能落目录。
@@ -591,6 +750,17 @@ export async function syncLibrary(input) {
       const itemKey = refKey(row.ref)
       if (!itemKey) continue
       live.add(itemKey)
+      if (typeof row.ref === 'string' && row.ref) {
+        bibRefs.push(row.ref)
+        bibRows.push({
+          ref: row.ref,
+          citekey: parseCitekey(row.extra),
+          title: row.title,
+          year: row.year,
+          venue: row.venue,
+          itemType: row.itemType,
+        })
+      }
       try {
         const previous = previousRecordFor(state.docs, itemKey)
         const detail = await reader.itemDetail(row.ref)
@@ -663,6 +833,28 @@ export async function syncLibrary(input) {
     replaceDocs(summary.docs)
   } else if (!dryRun && summary.stopped !== true && typeof writeState === 'function') {
     writeState(libraryDir, { ...state, docs: summary.docs })
+  }
+
+  // BibTeX 导出放在最后：镜像/回收/状态写回都已完成，bib 失败不影响镜像结果。
+  const syncBib = settings?.syncBib !== false
+  const bibCount = bibRefs.length
+  if (!syncBib) {
+    summary.bib = { ok: true, disabled: true, path: '03Reference/' + BIB_FILENAME, refs: bibCount }
+  } else if (dryRun) {
+    summary.bib = { ok: true, dryRun: true, path: '03Reference/' + BIB_FILENAME, refs: bibCount, skipped: 'dry-run' }
+  } else if (summary.stopped === true) {
+    summary.bib = { ok: true, path: '03Reference/' + BIB_FILENAME, refs: bibCount, skipped: 'stopped' }
+  } else {
+    summary.bib = await syncBibtex({
+      reader,
+      vault,
+      refs: bibRefs,
+      fingerprint: bibRefsFingerprint(bibRows),
+      previous: state.bib,
+      force,
+      docs: summary.docs,
+      logger,
+    })
   }
 
   summary.seconds = Math.round((Date.now() - started) / 1000)

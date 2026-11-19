@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## 2.3.0 — BibTeX 随同步自动导出；聊天引用气泡 + 右侧栏「文献引用」（2026-11-19）
+
+### 新增：03Reference 的 BibTeX 由插件自动维护
+- 镜像同步结束时把 Zotero 全库经 dsh-zotero 的 translator 导出成 BibTeX，原子写入 `03Reference/library.bib`；citekey 来自 Zotero/Better BibTeX，与镜像笔记 frontmatter 一致，`[@citekey]` 直接可用。
+- 指纹（ref + citekey + 标题 + 年份 + 来源 + 类型）未变且文件在时跳过导出（`/obsidian sync force` 强制重导）；分批 50 条走 `zoteroLibrary.export`，避免撞 dsh-zotero 的 `maxExportRefs` 上限。
+- 只写 `library.bib`，03Reference 下其它 `*.bib` 不删不碰；写失败/旧版 dsh-zotero 无 export/dry-run/被停止 都只降级成摘要，不让同步失败。
+- 笔记已有 citekey 但 bib 里找不到时统计 `missingCites`（Better BibTeX 没启用/pin 的预警）。`/obsidian status`、面板、`/obsidian sync` 都会显示引用库条数与更新时间；`vault-check` 的「缺少 03Reference/*.bib」提醒随之消失。
+- 新增配置项 `syncBib`（默认开）与设置页开关。
+
+### 新增：文献引用卡片 + 右侧栏「文献引用」
+- `lit_search` 改为结构化输出：模型可见文本与旧版**逐字一致**，额外通过 `presentationMeta` 记录 `searchId/query/count/hits`（citekey、笔记路径、页码、章节、摘录）作为 tool result meta；老宿主不支持 `presentationMeta` 时自动退回字符串工具。
+- 聊天里 `lit_search` 的工具视图换成「📚 文献检索」卡片：检索词 · 命中数 · 耗时；展开是引用气泡卡片（citekey / 标题 / p.N / 两行摘录），点卡片在右侧打开引用详情，头部可「在侧边栏查看全部」。
+- DSH 原生右侧栏新增「文献引用」标签（`dsh-resource://obsidian-citation/search/<searchId>[/<index>]` 资源协议 + `sidebarRightTabs` 类型）：显示本次检索命中列表与单条引用全文、笔记路径、复制路径；DSH 重启后旧 searchId 显示「检索已过期」，提示重新检索。
+- 引用检索结果在 host 内存里保留最近 20 次（LRU），供 `/cite` 路由回查；新增 `POST /api/obsidian-knowledge-evo/cite` 路由（ui-ready 标记列 7 条路由）。
+- 面板「处理队列」底部新增引用库状态行。
+
+### 工程
+- 新增 `tests/bib.test.mjs`、`tests/citations.test.mjs`；扩展 `library-sync`/`library-ui`/`client-module` 断言；测试 305 全绿；版本 2.3.0。
+
 ## 2.2.21 — /obsidian 不再改写用户原话；设置页可选库并检测完整性（2026-11-19）
 
 ### 修复：`/obsidian <问题>` 看起来像改写了用户提示词

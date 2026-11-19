@@ -116,6 +116,41 @@ export function createZoteroReader(ctx) {
       return withSignal(signal => service.item({ ref, include: ['attachments', 'notes'] }, signal))
     },
     /**
+     * 把一批条目 ref 导出成 BibTeX（走 dsh-zotero library 的 translator 导出，
+     * citekey 与 Zotero/Better BibTeX 一致）。
+     *
+     * library 服务单次最多 `maxExportRefs` 条（默认 50），这里按批调用再合并；
+     * 旧版 dsh-zotero 没有 `export` 时返回 `{unsupported:true}`，由同步流程降级
+     * （跳过 bib 导出，不影响镜像）。
+     *
+     * @param {string[]} refs `zotero://.../item/<KEY>` 形式的条目 ref
+     * @param {{batchSize?:number}} [options]
+     * @returns {Promise<{unsupported:boolean, text:string, batches:number}>}
+     */
+    async exportBibtex(refs, options = {}) {
+      if (typeof service.export !== 'function') return { unsupported: true, text: '', batches: 0 }
+      const list = (Array.isArray(refs) ? refs : [])
+        .map(ref => String(ref ?? '').trim())
+        .filter(Boolean)
+      if (list.length === 0) return { unsupported: false, text: '', batches: 0 }
+      // 服务端的 maxExportRefs 是活配置（默认 50）：按 50 一批最稳，超了整批会被拒。
+      const size = Math.max(1, Math.min(200, Number(options.batchSize) || 50))
+      const parts = []
+      let batches = 0
+      for (let index = 0; index < list.length; index += size) {
+        const batch = list.slice(index, index + size)
+        const result = await withSignal(signal => service.export({ refs: batch, format: 'bibtex' }, signal), 180000)
+        const text = typeof result?.text === 'string' ? result.text.trim() : ''
+        if (text) parts.push(text)
+        batches += 1
+      }
+      return {
+        unsupported: false,
+        text: parts.length > 0 ? parts.join('\n\n') + '\n' : '',
+        batches,
+      }
+    },
+    /**
      * 全部集合的 refKey → 路径（如 `['808','Clutter']`）。
      *
      * 条目详情里的 `collections` 只有名字没有父级；镜像要按 Zotero 分类落目录，

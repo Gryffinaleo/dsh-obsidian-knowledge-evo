@@ -5,9 +5,9 @@
 **DeepSeek Harness 插件：把 Zotero 文献库和项目日志，编译成一座会自我进化的 Obsidian 知识库。本地向量检索、本地 OCR、本地嵌入，零云端依赖。**
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.2.21-0e7490.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.3.0-0e7490.svg?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-DeepSeek%20Harness%20Desktop-4c1d95.svg?style=flat-square)](https://github.com/deepseek-ai/deepseek-harness)
-[![Tests](https://img.shields.io/badge/tests-292%20passing-16a34a.svg?style=flat-square)](tests)
+[![Tests](https://img.shields.io/badge/tests-305%20passing-16a34a.svg?style=flat-square)](tests)
 
 </div>
 
@@ -27,6 +27,8 @@
 - **本地全链路** — PyMuPDF 取文本 → DocLayout-YOLO 定位图/表/公式 → 本地 Ollama 视觉模型 OCR → bge-m3 嵌入。不调用任何云端解析服务，断网可用。
 - **MinerU 在线加速（可选）** — 填 MinerU Token 即可把缺文本页交给云端精准解析（vlm/pipeline），**纯在线调用，不含任何离线 MinerU**；每日 2000 页额度本地记账，额度不足先弹气泡问"是否改用本地 Ollama 继续"，选否就停任务并暂停同步。文件会上传 MinerU，涉密材料请继续用本地 Ollama。
 - **页码级引用** — 分块**永不跨页**，检索结果直接给 `[[笔记]] · p.12 · [@citekey]`，不会把你引到"大概某处"。
+- **一次同步，bib 也齐** — 镜像同步时顺带把 Zotero 全库导出成 `03Reference/library.bib`（BibTeX，citekey 与笔记一致）；`[@citekey]` 直接可引，不用再手动从 Zotero 导出。只写 `library.bib`，其它 `*.bib` 不碰。
+- **引用气泡 + 侧边栏** — `lit_search` 命中在聊天里显示为文献卡片（citekey / 笔记 / 页码 / 摘录），点开在右侧栏「文献引用」标签里看引用全文与笔记路径；与 `/obsidian` 问答协议配合，证据随手可查。
 - **增量且可续跑** — PDF 按 `size+mtime` 短路、OCR 按页缓存、向量按块 id 原地覆盖。中断十次也不必从头再来。
 - **进度看得见** — 面板（「Obsidian 文献库」）与 `/obsidian status` 会显示"全库多少篇、已索引多少、还剩多少待处理"、"正在扫哪一篇、第几页、本篇 OCR 几/几"；逐页日志写在 `.dsh/runtime/library/logs/ocr-*.log`；卡住有停滞看门狗。
 - **镜像逐条可见** — 同步成功一条就写一条笔记（元数据 + `<!-- ls:status -->` 索引状态块），不必等整库向量化完成；建索引结束后只更新状态块，用户正文不动。

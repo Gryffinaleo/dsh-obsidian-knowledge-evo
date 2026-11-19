@@ -218,6 +218,29 @@
           'vault.level.ok': '通过',
           'vault.level.warn': '提醒',
           'vault.level.error': '错误',
+          'bib.line': '引用库 library.bib · {entries} 条 · 更新于 {at}',
+          'bib.missing': '{n} 条 citekey 未匹配（检查 Better BibTeX）',
+          'bib.none': '引用库：尚未导出（下次同步时自动生成 03Reference/library.bib）',
+          'bib.failed': '引用库导出失败',
+          'cite.tool.title': '文献检索',
+          'cite.tool.summary': '{query} · {count} 条命中 · {took}s',
+          'cite.tool.empty': '没有命中，可换关键词再试。',
+          'cite.tool.old': '本次检索没有结构化引用数据（旧会话/旧版本），文本结果见下方。',
+          'cite.tool.openAll': '在侧边栏查看全部',
+          'cite.tool.expand': '展开',
+          'cite.tool.collapse': '收起',
+          'cite.tab': '文献引用',
+          'cite.expired': '这次检索已过期（插件重启或超出最近 20 次检索），请重新检索。',
+          'cite.loading': '正在读取引用…',
+          'cite.empty': '本次检索没有命中。',
+          'cite.summary': '检索「{query}」· {count} 条命中 · {took}s',
+          'cite.rank': '#{n}',
+          'cite.page': 'p.{page}',
+          'cite.copyPath': '复制笔记路径',
+          'cite.copied': '已复制',
+          'cite.note': '笔记：{path}',
+          'cite.noPath': '（这条命中没有关联笔记路径）',
+          'cite.selected': '当前引用',
           'group.connection': '连接',
           'group.models': '模型',
           'group.parsing': '解析',
@@ -237,6 +260,7 @@
           'field.embedBatch': '嵌入批大小',
           'field.debounceMs': '变更防抖（毫秒）',
           'field.autoSyncOnStart': '启动时自动同步',
+          'field.syncBib': '同步时导出 BibTeX（03Reference/library.bib）',
           'field.ocrProvider': 'OCR 后端',
           'field.mineruApiToken': 'MinerU Token',
           'field.mineruBaseUrl': 'MinerU API 地址',
@@ -465,6 +489,29 @@
           'vault.level.ok': 'OK',
           'vault.level.warn': 'Warn',
           'vault.level.error': 'Error',
+          'bib.line': 'Reference library library.bib · {entries} entries · updated {at}',
+          'bib.missing': '{n} citekeys unmatched (check Better BibTeX)',
+          'bib.none': 'Reference library: not exported yet (03Reference/library.bib appears on the next sync)',
+          'bib.failed': 'Reference export failed',
+          'cite.tool.title': 'Literature search',
+          'cite.tool.summary': '{query} · {count} hits · {took}s',
+          'cite.tool.empty': 'No hits; try another query.',
+          'cite.tool.old': 'This call has no structured citation data (old session/version); the text result is below.',
+          'cite.tool.openAll': 'Open all in sidebar',
+          'cite.tool.expand': 'Expand',
+          'cite.tool.collapse': 'Collapse',
+          'cite.tab': 'Citations',
+          'cite.expired': 'This search has expired (plugin reloaded or beyond the last 20 searches). Search again.',
+          'cite.loading': 'Loading citations…',
+          'cite.empty': 'No hits in this search.',
+          'cite.summary': '“{query}” · {count} hits · {took}s',
+          'cite.rank': '#{n}',
+          'cite.page': 'p.{page}',
+          'cite.copyPath': 'Copy note path',
+          'cite.copied': 'Copied',
+          'cite.note': 'Note: {path}',
+          'cite.noPath': '(this hit has no note path)',
+          'cite.selected': 'Selected citation',
           'group.connection': 'Connection',
           'group.models': 'Models',
           'group.parsing': 'Parsing',
@@ -484,6 +531,7 @@
           'field.embedBatch': 'Embedding batch',
           'field.debounceMs': 'Change debounce (ms)',
           'field.autoSyncOnStart': 'Sync on start',
+          'field.syncBib': 'Export BibTeX during sync (03Reference/library.bib)',
           'field.ocrProvider': 'OCR backend',
           'field.mineruApiToken': 'MinerU token',
           'field.mineruBaseUrl': 'MinerU API base URL',
@@ -631,7 +679,25 @@
         '.oke-check-warn .oke-check-tag{color:var(--dsw-alias-label-secondary)}',
         '.oke-check-error .oke-check-tag{color:var(--dsw-alias-state-error-primary)}',
         '.oke-check-label{flex:none;color:var(--dsw-alias-label-secondary)}',
-        '.oke-check-detail{min-width:0;overflow-wrap:anywhere}'
+        '.oke-check-detail{min-width:0;overflow-wrap:anywhere}',
+        '.oke-cite-card{display:flex;flex-direction:column;gap:3px;text-align:left;font:inherit;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:8px 10px;cursor:pointer;transition:border-color .15s ease,box-shadow .15s ease}',
+        '.oke-cite-card:hover{border-color:var(--dsw-alias-brand-primary);box-shadow:0 4px 14px rgba(0,0,0,.18)}',
+        '.oke-cite-card[data-selected="true"]{border-color:var(--dsw-alias-brand-primary)}',
+        '.oke-cite-head{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}',
+        '.oke-cite-chip{flex:none;font-size:10px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border-radius:4px;padding:1px 5px}',
+        '.oke-cite-title{min-width:0;flex:1;font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.oke-cite-page{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
+        '.oke-cite-snippet{font-size:11px;line-height:1.5;color:var(--dsw-alias-label-secondary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}',
+        '.oke-cite-foot{font-size:10px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.oke-cite-list{display:flex;flex-direction:column;gap:6px;margin-top:2px}',
+        '.oke-cite-tool{display:flex;flex-direction:column;gap:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);border-radius:10px;padding:8px 10px}',
+        '.oke-cite-tool-head{display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer;flex-wrap:wrap}',
+        '.oke-cite-tool-title{font-size:12px;font-weight:600;flex:none}',
+        '.oke-cite-tool-summary{font-size:11px;color:var(--dsw-alias-label-secondary);min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.oke-cite-tool-body{display:flex;flex-direction:column;gap:6px}',
+        '.oke-cite-quote{margin:0;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-markdown-code-block);font-size:11px;line-height:1.6;color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow:auto;user-select:text}',
+        '.oke-cite-meta{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--dsw-alias-label-secondary)}',
+        '.oke-cite-path{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}'
       ].join('')
 
       // ---------------------------------------------------------------- utils
@@ -1203,6 +1269,17 @@
           h(Kpi, { label: t('kpi.size'), value: fmtMb(index.mb) })
         )
 
+        // 引用库（BibTeX）：同步时从 Zotero 导出到 03Reference/library.bib。
+        var bibInfo = snap.bib && typeof snap.bib === 'object' ? snap.bib : null
+        var bibText = bibInfo
+          ? (bibInfo.ok === false
+            ? t('bib.failed') + '：' + String(bibInfo.error || bibInfo.skipped || '')
+            : fill(t('bib.line'), {
+              entries: fmtNum(bibInfo.entries),
+              at: String(bibInfo.updatedAt || '').slice(0, 16).replace('T', ' ')
+            }) + (num(bibInfo.missingCites) > 0 ? ' · ' + fill(t('bib.missing'), { n: fmtNum(bibInfo.missingCites) }) : ''))
+          : t('bib.none')
+
         // 队列：全库/已索引/待处理/待 OCR/未镜像，这组数回答"还剩多少篇要做"。
         var queueSection = h('section', { className: 'oke-section' },
           h('h3', { className: 'oke-section-title' },
@@ -1229,7 +1306,8 @@
             : (num(queue.mirrorDocs) > 0 ? h('div', { className: 'oke-hint' }, fill(t('queue.mirrorOk'), { n: fmtNum(queue.mirrorDocs), total: fmtNum(queue.mirrorTotal || queue.totalDocs) })) : null),
           num(queue.mirrorNoPdf) > 0
             ? h('div', { className: 'oke-hint' }, fill(t('queue.mirrorNoPdf'), { n: fmtNum(queue.mirrorNoPdf) }))
-            : null
+            : null,
+          h('div', { className: bibInfo && bibInfo.ok === false ? 'oke-warn' : 'oke-hint' }, bibText)
         )
 
         // MinerU 额度：今日已用/上限/剩余/重置；额度不足或 Token 问题时在下方给醒目提示。
@@ -1491,7 +1569,8 @@
           id: 'sync',
           fields: [
             { key: 'debounceMs', type: 'int' },
-            { key: 'autoSyncOnStart', type: 'bool' }
+            { key: 'autoSyncOnStart', type: 'bool' },
+            { key: 'syncBib', type: 'bool' }
           ]
         },
         {
@@ -1735,6 +1814,234 @@
           msg ? h('div', { className: 'oke-msg', role: 'status' }, msg) : null,
           h(VaultReport, { report: report, t: t })
         )
+      }
+
+      // ---------------------------------------------------- 文献引用（卡片/侧栏）
+
+      /** 右侧栏「文献引用」标签的 id / 资源协议（与 host 契约无关，纯客户端）。 */
+      var CITATION_TAB_ID = 'obsidian-knowledge-evo:citation'
+      var CITATION_PROTOCOL = 'obsidian-citation'
+      var CITATION_ADDRESS = 'dsh-resource://' + CITATION_PROTOCOL + '/'
+      /** 聊天卡片点击 → 打开右侧栏；由 apply 里注入的服务填充（缺失时是空操作）。 */
+      var citationOpenRef = { open: function () {} }
+      /** 查询 scope 上的服务（apply 早/晚挂载都不报错）。 */
+      function serviceOf(scope, name) {
+        try {
+          if (scope && typeof scope.get === 'function') return scope.get(name) || null
+        } catch (error) { /* service not mounted */ }
+        return null
+      }
+
+      /** searchId(+可选命中下标) → 右侧栏资源地址。 */
+      function citationAddress(searchId, index) {
+        var id = String(searchId === undefined || searchId === null ? '' : searchId).trim()
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return ''
+        var base = CITATION_ADDRESS + 'search/' + encodeURIComponent(id)
+        if (typeof index === 'number' && Number.isFinite(index) && index >= 0) return base + '/' + String(Math.floor(index))
+        return base
+      }
+
+      /** 资源地址 → { searchId, index|null }；非法地址返回 null。 */
+      function parseCitationAddress(address) {
+        var text = String(address === undefined || address === null ? '' : address).trim()
+        if (!text) return null
+        var url
+        try { url = new URL(text) } catch (error) { return null }
+        if (url.protocol !== 'dsh-resource:' || url.hostname !== CITATION_PROTOCOL) return null
+        var parts = url.pathname.split('/').filter(Boolean)
+        if (parts.length < 2 || parts[0] !== 'search') return null
+        var searchId = decodeURIComponent(parts[1])
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(searchId)) return null
+        var index = parts.length > 2 && /^\d+$/.test(parts[2]) ? Number(parts[2]) : null
+        return { searchId: searchId, index: index }
+      }
+
+      /** 笔记路径 → 卡片上显示的短标题（去掉目录与 .md）。 */
+      function citationShortTitle(notePath) {
+        var text = String(notePath === undefined || notePath === null ? '' : notePath).trim()
+        if (!text) return ''
+        var base = text.split('/').pop().split('\\').pop()
+        return base.replace(/\.md$/i, '')
+      }
+
+      /** 一条命中 → 气泡卡片（聊天卡片与侧栏复用）。 */
+      function CitationCard(props) {
+        var item = props.item && typeof props.item === 'object' ? props.item : {}
+        var t = props.t
+        var citekey = String(item.citekey || '').trim()
+        var title = String(item.title || '').trim() || citationShortTitle(item.notePath) || t('cite.noPath')
+        var page = num(item.page)
+        var snippet = String(item.snippet || item.text || '').replace(/\s+/g, ' ')
+        var foot = String(item.citation || item.heading || '')
+        return h('button', {
+          type: 'button',
+          className: 'oke-cite-card',
+          onClick: typeof props.onClick === 'function' ? props.onClick : undefined,
+          'data-selected': props.selected === true ? 'true' : undefined
+        },
+          h('div', { className: 'oke-cite-head' },
+            citekey ? h('span', { className: 'oke-cite-chip' }, citekey) : null,
+            h('span', { className: 'oke-cite-title' }, title),
+            page > 0 ? h('span', { className: 'oke-cite-page' }, fill(t('cite.page'), { page: page })) : null
+          ),
+          snippet ? h('div', { className: 'oke-cite-snippet' }, snippet) : null,
+          foot ? h('div', { className: 'oke-cite-foot' }, foot) : null
+        )
+      }
+
+      /**
+       * 聊天里的 lit_search 工具视图：读 tool result 的 `meta`（presentationMeta），
+       * 折叠头显示检索词/命中数，展开是引用气泡卡片；点卡片打开右侧栏引用详情。
+       */
+      function LitSearchRow(props) {
+        var t = props.t
+        var block = props.block && typeof props.block === 'object' ? props.block : {}
+        var meta = block.meta && typeof block.meta === 'object' ? block.meta : null
+        var hits = meta && Array.isArray(meta.hits) ? meta.hits : []
+        var openCitation = typeof props.openCitation === 'function' ? props.openCitation : null
+        var disclosure = typeof props.useDisclosure === 'function' ? props.useDisclosure() : null
+        var expanded = disclosure === null || disclosure.expanded !== false
+        var toggle = disclosure && typeof disclosure.toggle === 'function' ? disclosure.toggle : function () {}
+        var searchId = meta ? String(meta.searchId || '') : ''
+        var count = meta ? num(meta.count) : hits.length
+        var took = meta ? num(meta.took) : 0
+        var query = meta ? String(meta.query || '') : ''
+        var summary = meta
+          ? fill(t('cite.tool.summary'), { query: query || '—', count: fmtNum(count), took: took })
+          : t('cite.tool.old')
+        var openAll = function (event) {
+          if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+          if (openCitation && searchId) openCitation(citationAddress(searchId))
+        }
+        var header = h('div', {
+          className: 'oke-cite-tool-head',
+          role: 'button',
+          tabIndex: 0,
+          'aria-expanded': expanded ? 'true' : 'false',
+          onClick: toggle,
+          onKeyDown: function (event) {
+            if (event.key !== 'Enter' && event.key !== ' ') return
+            event.preventDefault()
+            toggle()
+          }
+        },
+          h('span', { className: 'oke-cite-tool-title' }, '📚 ' + t('cite.tool.title')),
+          h('span', { className: 'oke-cite-tool-summary' }, summary),
+          searchId && openCitation
+            ? h('span', {
+              className: 'oke-hint',
+              role: 'button',
+              tabIndex: 0,
+              onClick: openAll,
+              onKeyDown: function (event) {
+                if (event.key !== 'Enter' && event.key !== ' ') return
+                event.preventDefault()
+                openAll(event)
+              }
+            }, t('cite.tool.openAll'))
+            : null
+        )
+        var body = null
+        if (expanded) {
+          if (!meta) body = h('div', { className: 'oke-hint' }, t('cite.tool.old'))
+          else if (hits.length === 0) body = h('div', { className: 'oke-hint' }, t('cite.tool.empty'))
+          else {
+            body = h('div', { className: 'oke-cite-tool-body' },
+              h('div', { className: 'oke-cite-list' },
+                hits.slice(0, 8).map(function (hit, index) {
+                  return h(CitationCard, {
+                    key: index,
+                    item: hit,
+                    t: t,
+                    onClick: function () {
+                      if (openCitation) openCitation(citationAddress(searchId, index))
+                    }
+                  })
+                })
+              )
+            )
+          }
+        }
+        return h('div', { className: 'oke-cite-tool' }, header, body)
+      }
+
+      /** 右侧栏「文献引用」标签：从资源 provider 读回 /cite 结果并渲染。 */
+      function CitationTab(props) {
+        var info = typeof props.useTabInfo === 'function' ? props.useTabInfo() : null
+        var tab = info && info.tab ? info.tab : null
+        var address = tab && tab.contentId ? String(tab.contentId) : ''
+        var parsed = parseCitationAddress(address)
+        // 始终调用 useResource（hooks 顺序固定）；非法地址给一个不会被真正打开的占位地址。
+        var lookup = address || CITATION_ADDRESS + 'search/invalid'
+        var resource = typeof props.useResource === 'function' ? props.useResource(lookup) : null
+        return h(CitationTabBody, { t: props.t, parsed: parsed, resource: resource })
+      }
+
+      function CitationTabBody(props) {
+        var t = props.t
+        var parsed = props.parsed
+        var resource = props.resource && typeof props.resource === 'object' ? props.resource : {}
+        var value = resource.value && typeof resource.value === 'object' ? resource.value : null
+        var failure = resource.failure || null
+        var selectedPair = useState(value && typeof value.selectedIndex === 'number' ? value.selectedIndex : null)
+        var selected = selectedPair[0]
+        var setSelected = selectedPair[1]
+        var copiedPair = useState('')
+        var copied = copiedPair[0]
+        var setCopied = copiedPair[1]
+        var copyPath = function (path) {
+          var text = String(path || '')
+          if (!text || typeof navigator === 'undefined' || !navigator.clipboard) return
+          try {
+            navigator.clipboard.writeText(text).then(function () { setCopied(text) }, function () { setCopied('') })
+          } catch (error) { setCopied('') }
+        }
+        if (!parsed) return h('div', { className: 'oke-hint' }, t('cite.expired'))
+        if (failure) return h('div', { className: 'oke-warn', role: 'status' }, readableError(failure.message || failure))
+        if (!value) return h('div', { className: 'oke-hint' }, t('cite.loading'))
+        var items = Array.isArray(value.items) ? value.items : []
+        if (items.length === 0) return h('div', { className: 'oke-hint' }, t('cite.empty'))
+        var active = typeof selected === 'number' && selected >= 0 && selected < items.length ? items[selected] : null
+        var head = h('div', { className: 'oke-stack' },
+          h('div', { className: 'oke-section-title' },
+            h('span', null, t('cite.tab')),
+            h('b', null, fill(t('cite.summary'), { query: value.query || '—', count: fmtNum(value.count), took: num(value.took) }))
+          ),
+          active
+            ? h('div', { className: 'oke-cite-tool' },
+              h('div', { className: 'oke-cite-meta' },
+                h('span', null, t('cite.selected') + '：' + (String(active.citekey || '').trim() || t('cite.rank', { n: num(active.index) + 1 }))),
+                active.title ? h('span', null, String(active.title)) : null,
+                active.heading ? h('span', null, String(active.heading)) : null
+              ),
+              h('div', { className: 'oke-cite-quote' }, String(active.text || active.snippet || '')),
+              String(active.notePath || '')
+                ? h('div', { className: 'oke-stack' },
+                  h('div', { className: 'oke-cite-path' }, fill(t('cite.note'), { path: String(active.notePath) })),
+                  h(Btn, {
+                    label: copied === String(active.notePath) ? t('cite.copied') : t('cite.copyPath'),
+                    onClick: function () { copyPath(active.notePath) }
+                  })
+                )
+                : h('div', { className: 'oke-hint' }, t('cite.noPath'))
+            )
+            : null,
+          h('div', { className: 'oke-cite-list' },
+            items.map(function (item, index) {
+              return h(CitationCard, {
+                key: index,
+                item: item,
+                t: t,
+                selected: index === selected,
+                onClick: function () {
+                  setSelected(index)
+                  citationOpenRef.open(null, citationAddress(parsed.searchId, index))
+                }
+              })
+            })
+          )
+        )
+        return h('div', { className: 'oke-stack' }, head)
       }
 
       function SettingsPage(props) {
@@ -2176,6 +2483,81 @@
           })
         }
 
+        // 文献引用 UI：聊天卡片（tool.call.toolview）+ 原生右侧栏「文献引用」标签。
+        // 这些 service 由 DSH Web 应用提供；缺失时只丢引用 UI，面板/设置页不受影响。
+        try {
+          ctx.inject(['resources', 'sidebarRight', 'sidebarRightTabs'], function (scope) {
+            var resources = serviceOf(scope, 'resources')
+            var sidebarRight = serviceOf(scope, 'sidebarRight')
+            var sidebarRightTabs = serviceOf(scope, 'sidebarRightTabs')
+
+            if (resources && typeof resources.register === 'function') {
+              var offProvider = resources.register({
+                protocol: CITATION_PROTOCOL,
+                async *open(address, options) {
+                  var parsed = parseCitationAddress(address)
+                  if (!parsed) throw new Error(t('cite.expired'))
+                  var payload = await post('cite', {
+                    searchId: parsed.searchId,
+                    index: parsed.index === null ? undefined : parsed.index
+                  })
+                  yield { ok: true, value: payload }
+                  var signal = options && options.signal
+                  if (signal) {
+                    await new Promise(function (resolve) {
+                      if (signal.aborted) return resolve()
+                      signal.addEventListener('abort', function () { resolve() }, { once: true })
+                    })
+                  }
+                }
+              })
+              addCleanup(offProvider)
+            }
+
+            if (sidebarRightTabs && typeof sidebarRightTabs.register === 'function') {
+              var offType = sidebarRightTabs.register({
+                id: CITATION_TAB_ID,
+                kind: CITATION_PROTOCOL,
+                patterns: [CITATION_ADDRESS + '**'],
+                priority: 'builtin',
+                canOpen: function (address) { return parseCitationAddress(address) !== null },
+                title: function () { return t('cite.tab') }
+              })
+              addCleanup(offType)
+            }
+
+            if (sidebarRight && typeof sidebarRight.openResourceIn === 'function') {
+              citationOpenRef.open = function (sessionId, address) {
+                if (!address) return
+                try { sidebarRight.openResourceIn(sessionId, address) } catch (error) { /* 面板可能不可用 */ }
+              }
+              addCleanup(function () { citationOpenRef.open = function () {} })
+            }
+
+            if (ctx.slots && typeof ctx.slots.inject === 'function') {
+              var offPane = ctx.slots.inject('sidebar.right.pane.tab', function () {
+                return ctx.slots.register({ name: 'sidebar.right.pane.tab', key: CITATION_TAB_ID, locale: NS }, CitationTab)
+              })
+              addCleanup(offPane)
+            }
+          })
+        } catch (error) { /* 旧宿主：引用 UI 静默缺席 */ }
+
+        // 聊天引用卡片：lit_search 的结构化 meta → 气泡卡片；点开右侧栏引用详情。
+        if (ctx.slots && typeof ctx.slots.inject === 'function' && typeof ctx.slots.register === 'function') {
+          var toolviewOff = ctx.slots.inject('tool.call.toolview', function () {
+            return ctx.slots.register({
+              name: 'tool.call.toolview',
+              key: 'lit_search',
+              locale: NS,
+              inject: function (sessionId) {
+                return { openCitation: function (address) { citationOpenRef.open(sessionId, address) } }
+              }
+            }, LitSearchRow)
+          })
+          addCleanup(toolviewOff)
+        }
+
         // Settings page: lazily attached once the plugin-config slot exists.
         if (ctx.slots && typeof ctx.slots.inject === 'function' && typeof ctx.slots.register === 'function') {
           var slotOff = ctx.slots.inject('plugins.bundle.config', function () {
@@ -2203,7 +2585,10 @@
           fmtRate: fmtRate,
           fmtRelative: fmtRelative,
           trendSummary: trendSummary,
-          actionSummaryText: actionSummaryText
+          actionSummaryText: actionSummaryText,
+          citationAddress: citationAddress,
+          parseCitationAddress: parseCitationAddress,
+          citationShortTitle: citationShortTitle
         }
       }
     }

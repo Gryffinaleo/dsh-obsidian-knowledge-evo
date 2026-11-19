@@ -16,6 +16,7 @@ import {
   ROUTE_STATE,
   ROUTE_VAULT_CHECK,
   ROUTE_VAULT_SET,
+  ROUTE_CITE,
   buildSnapshot,
   readMetrics,
   registerUiRoutes,
@@ -264,9 +265,12 @@ test('Snapshot 组装：index / ocr / state / trend / settings 按契约字段�
       'mineruTokenExpiresAt', 'mineruTokenExpiresEstimated', 'mineruTokenFingerprint',
       'mineruTokenSetAt',
       'ocrDpi', 'ocrEnabled', 'ocrModel', 'ocrProvider', 'ocrStallTimeoutMs',
-      'ocrTimeoutMs', 'ollamaBaseUrl', 'pythonExe', 'vaultPath', 'vaultPathSource', 'zoteroDataDir',
+      'ocrTimeoutMs', 'ollamaBaseUrl', 'pythonExe', 'syncBib', 'vaultPath', 'vaultPathSource', 'zoteroDataDir',
     ])
     assert.equal(snapshot.settings.mineruApiTokenSet, false)
+    // 引用库（BibTeX）状态：没跑过同步时为 null，跑过后是 syncBibtex 的摘要。
+    assert.equal(Object.prototype.hasOwnProperty.call(snapshot, 'bib'), true)
+    assert.equal(snapshot.bib, null)
     assert.equal(snapshot.settings.ocrProvider, 'auto')
     assert.equal(snapshot.settings.ocrDpi, LIBRARY_DEFAULTS.ocrDpi)
     assert.equal(snapshot.settings.embedModel, 'bge-m3:latest')
@@ -461,8 +465,8 @@ test('registerUiRoutes：注册 6 条 POST 路由，信封与动作语义正确'
 
     const cleanup = registerUiRoutes(controller, ctx)
     assert.equal(injectCalls, 1)
-    assert.equal(routes.length, 6)
-    assert.deepEqual(routes.map(route => route.path).sort(), [ROUTE_ACT, ROUTE_MODELS, ROUTE_SETTINGS, ROUTE_STATE, ROUTE_VAULT_CHECK, ROUTE_VAULT_SET])
+    assert.equal(routes.length, 7)
+    assert.deepEqual(routes.map(route => route.path).sort(), [ROUTE_ACT, ROUTE_CITE, ROUTE_MODELS, ROUTE_SETTINGS, ROUTE_STATE, ROUTE_VAULT_CHECK, ROUTE_VAULT_SET])
     for (const route of routes) {
       assert.deepEqual(route.methods, ['POST'])
       assert.equal(route.requestBody, 'buffered')

@@ -40,6 +40,8 @@ export const ROUTE_MODELS = ROUTE_PREFIX + '/models'
 export const ROUTE_VAULT_CHECK = ROUTE_PREFIX + '/vault-check'
 /** 知识库位置：先检测再保存（写进当前库的 settings-ui.json，重启插件后生效）。 */
 export const ROUTE_VAULT_SET = ROUTE_PREFIX + '/vault-set'
+/** 引用详情：按 lit_search 的 searchId 回查命中内容（聊天引用卡片/右侧栏用）。 */
+export const ROUTE_CITE = ROUTE_PREFIX + '/cite'
 
 /** 趋势采样：最多每 60 秒一条，文件保留最近 2000 行，接口最多返回最近 180 个点。 */
 export const TREND_INTERVAL_MS = 60000
@@ -711,6 +713,8 @@ export async function buildSnapshot(controller, options = {}) {
       interrupted: isPlainObject(state.interrupted) ? state.interrupted : null,
     },
     busy,
+    // 引用库（BibTeX）：同步时从 Zotero 导出到 03Reference/library.bib；没跑过为 null。
+    bib: isPlainObject(state.bib) ? state.bib : null,
     // 动作结果：act 启动时写 lastAction，后台任务结束时写 lastActionResult。
     lastAction: isPlainObject(state.lastAction) ? state.lastAction : null,
     lastActionResult: isPlainObject(state.lastActionResult) ? state.lastActionResult : null,
@@ -996,6 +1000,46 @@ async function handleVaultSet(controller, req) {
   return okEnvelope({ saved: true, restartRequired: true, report, vaultPath: report.path, source: 'settings-ui' })
 }
 
+/**
+ * 引用详情：按 `lit_search` 返回的 searchId 回查本轮命中。
+ * searchId 只保留在进程内存（最近 20 次检索），DSH 重启后返回 expired，
+ * 前端据此提示"重新检索"而不是显示空数据。
+ */
+async function handleCite(controller, req) {
+  const body = await readRequestBody(req)
+  const record = typeof controller?.retainedSearch === 'function'
+    ? controller.retainedSearch(body?.searchId)
+    : null
+  if (!record) {
+    return failEnvelope('expired', '这次检索已经过期（插件重启或超出最近 20 次检索），请重新检索。')
+  }
+  const hits = Array.isArray(record.hits) ? record.hits : []
+  const items = hits.map((hit, index) => ({
+    index,
+    rank: Number(hit?.rank) || index + 1,
+    docId: String(hit?.docId ?? ''),
+    notePath: String(hit?.notePath ?? ''),
+    page: Number(hit?.page) || 0,
+    heading: String(hit?.heading ?? ''),
+    title: String(hit?.title ?? ''),
+    citekey: String(hit?.citekey ?? ''),
+    citation: String(hit?.citation ?? ''),
+    snippet: String(hit?.text ?? '').replace(/\s+/g, ' ').slice(0, 400),
+    text: String(hit?.text ?? '').replace(/\s+/g, ' ').slice(0, 800),
+  }))
+  const rawIndex = Number.isInteger(body?.index) ? Number(body.index) : -1
+  const selectedIndex = rawIndex >= 0 && rawIndex < items.length ? rawIndex : null
+  return okEnvelope({
+    searchId: record.id,
+    query: record.query,
+    took: record.took,
+    count: record.count,
+    at: record.at,
+    items,
+    selectedIndex,
+  })
+}
+
 /** 包一层 try/catch：任何路由异常都回 {ok:false} 信封，不让 host 500。 */
 function safeHandler(handler) {  return async req => {
     try {
@@ -1027,9 +1071,9 @@ function writeUiReadyMarker(controller) {
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'ui-ready.json'), JSON.stringify({
       at: new Date().toISOString(),
-      routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS, ROUTE_VAULT_CHECK, ROUTE_VAULT_SET],
+      routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS, ROUTE_VAULT_CHECK, ROUTE_VAULT_SET, ROUTE_CITE],
       pid: process.pid,
-      build: '2.2.21-ui',
+      build: '2.3.0-ui',
     }, null, 2), 'utf8')
   } catch {
     // 标记写不进去不影响路由
@@ -1057,6 +1101,7 @@ export function registerUiRoutes(controller, ctx) {
   const settingsHandler = safeHandler(req => handleSettings(controller, req))
   const vaultCheckHandler = safeHandler(req => handleVaultCheck(controller, req))
   const vaultSetHandler = safeHandler(req => handleVaultSet(controller, req))
+  const citeHandler = safeHandler(req => handleCite(controller, req))
   const modelsHandler = safeHandler(async () => okEnvelope(await cachedModels(currentSettingsOf(controller))))
 
   const mount = (injected, connection, path, handler, label) => {
@@ -1084,6 +1129,7 @@ export function registerUiRoutes(controller, ctx) {
       mount(c, connection, ROUTE_MODELS, modelsHandler, 'obsidian-knowledge-evo: models route')
       mount(c, connection, ROUTE_VAULT_CHECK, vaultCheckHandler, 'obsidian-knowledge-evo: vault-check route')
       mount(c, connection, ROUTE_VAULT_SET, vaultSetHandler, 'obsidian-knowledge-evo: vault-set route')
+      mount(c, connection, ROUTE_CITE, citeHandler, 'obsidian-knowledge-evo: cite route')
       // 落地标记：装完没重启、或路由因故没挂上时，排查只看这一个文件就够。
       // 只有真的挂到了路由才写，避免"看起来已就绪"的假象。
       if (disposers.length > 0) writeUiReadyMarker(controller)

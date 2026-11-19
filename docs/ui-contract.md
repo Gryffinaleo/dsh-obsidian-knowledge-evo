@@ -35,6 +35,7 @@ ctx.inject(['connection'], c => {
 | `/api/obsidian-knowledge-evo/settings` | `{ patch: Record<string, unknown> }` | `Settings` |
 | `/api/obsidian-knowledge-evo/vault-check` | `{ path?: string }`（省略 = 检测当前生效库） | `VaultReport`（只读检测，不落盘） |
 | `/api/obsidian-knowledge-evo/vault-set` | `{ path: string }` | `{ saved: boolean, restartRequired: boolean, report: VaultReport, vaultPath: string, source?: string }` |
+| `/api/obsidian-knowledge-evo/cite` | `{ searchId: string, index?: number }` | `CitePayload`（按 `lit_search` 的 searchId 回查命中；过期返回 `error.code = 'expired'`） |
 | `/api/obsidian-knowledge-evo/models` | `{}` | `{ vision: string[]; embedding: string[] }` |
 
 `act` 的语义：
@@ -202,7 +203,17 @@ ctx.inject(['connection'], c => {
   "mineruTokenExpiresAt": null,          // 只读：JWT exp 或保存时间 + 90 天估算
   "mineruTokenExpiresEstimated": false,  // 只读：true = 按 90 天有效期估算
   "mineruTokenFingerprint": "ab12cd34ef56",
-  "vaultPathSource": "settings-ui"        // 只读：config | settings-ui | detected | env | none
+  "vaultPathSource": "settings-ui",       // 只读：config | settings-ui | detected | env | none
+  "syncBib": true,                        // 同步时导出 03Reference/library.bib（BibTeX）
+  "bib": {                                // 只读：最近一次 BibTeX 导出摘要（没跑过为 null）
+    "ok": true,
+    "path": "03Reference/library.bib",
+    "entries": 417,
+    "refs": 417,
+    "updatedAt": "2026-11-19T13:30:00.000Z",
+    "missingCites": 0,
+    "skipped": "unchanged"                // unchanged | dry-run | stopped | unsupported | error | io（可选）
+  }
 }
 ```
 
@@ -244,6 +255,52 @@ python 子进程这么久没有任何输出就杀掉本次运行、继续下一�
 检查项 id：`path`、`exists`、`obsidian`、`skeleton`、`literature`、`bib`、`runtime`、`state`、`index`、`writable`、`disk`、`zotero`。
 `error` 阻断保存；`warn` 允许保存但界面展示提醒。相对路径可检测，但会多一条「建议改绝对路径」的 warn
 （相对路径在不同工作区会解析到不同目录）。
+
+## 文献引用契约（聊天卡片 + 右侧栏）
+
+**工具输出**：`lit_search` 注册时声明 `output = { schema, render, presentationMeta }`。
+模型看到的是 `render` 出的文本（与 2.2 版逐字一致）；宿主把 `presentationMeta(args, value)` 记进 tool result 的 `meta`：
+
+```jsonc
+{
+  "searchId": "1a2b3c4d",           // 本次检索 id（host 内存 LRU 20 条）
+  "query": "海杂波建模",
+  "took": 1.2,
+  "count": 59498,
+  "hits": [
+    { "rank": 1, "docId": "ABCD1234", "notePath": "02Literature/808/Clutter/马 - 2022 - 海杂波.md",
+      "page": 82, "heading": "第三章 海浪谱", "title": "…", "citekey": "ma2022",
+      "citation": "[[02Literature/…]] · p.82 · [@ma2022]", "snippet": "≤240 字摘录" }
+  ]
+}
+```
+
+**client 侧注册**：
+- `ctx.slots.register({ name: 'tool.call.toolview', key: 'lit_search' }, LitSearchRow)`：读 `block.meta` 渲染引用气泡卡片；点卡片/头部走 `sidebarRight.openResourceIn(sessionId, address)`。
+- `ctx.inject(['resources','sidebarRight','sidebarRightTabs'], …)` 可选集成：
+  - `ctx.resources.register({ protocol: 'obsidian-citation', async *open(address, { signal }) { yield { ok: true, value }; … } })`，`open` 里 POST `cite` 取数据；
+  - `ctx.sidebarRightTabs.register({ id: 'obsidian-knowledge-evo:citation', kind: 'obsidian-citation', patterns: ['dsh-resource://obsidian-citation/**'], priority: 'builtin', canOpen, title })`；
+  - `ctx.slots.register({ name: 'sidebar.right.pane.tab', key: 'obsidian-knowledge-evo:citation' }, CitationTab)`。
+
+**地址**：`dsh-resource://obsidian-citation/search/<searchId>`（列表）或 `.../search/<searchId>/<index>`（单条选中）。
+searchId 只活在 host 进程内存里，DSH 重启后 `cite` 返回 `expired`，标签体显示「重新检索」提示。
+服务缺失/旧宿主时以上注册整体跳过，面板与设置页不受影响。
+
+**`CitePayload`**（`/cite` 返回的 `value`）：
+
+```jsonc
+{
+  "searchId": "1a2b3c4d", "query": "海杂波建模", "took": 1.2, "count": 59498,
+  "at": "2026-11-19T13:40:00.000Z",
+  "items": [
+    { "index": 0, "rank": 1, "docId": "ABCD1234", "notePath": "02Literature/…/马 - 2022 - 海杂波.md",
+      "page": 82, "heading": "第三章 海浪谱", "title": "…", "citekey": "ma2022",
+      "citation": "[[02Literature/…]] · p.82 · [@ma2022]",
+      "snippet": "≤400 字摘录", "text": "≤800 字正文" }
+  ],
+  "selectedIndex": 0              // 请求带 index 时回传，否则 null
+}
+```
 
 ## client 侧要求
 

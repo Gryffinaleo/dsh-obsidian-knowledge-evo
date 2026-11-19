@@ -92,6 +92,33 @@ export function createLibraryController(options) {
   let autoResumeIndex = false
   let decisionTimer = null
   const counters = { events: 0, syncs: 0, indexRuns: 0 }
+  /**
+   * 最近的 lit_search 结果：引用卡片/侧边栏按 searchId 回查命中内容。
+   * 只存内存（LRU 20 条）：DSH 重启后旧 searchId 失效，前端显示"检索已过期"。
+   */
+  const RECENT_SEARCH_LIMIT = 20
+  const recentSearches = new Map()
+  function retainSearch(result) {
+    const id = randomUUID().slice(0, 8)
+    recentSearches.set(id, {
+      id,
+      query: String(result?.query ?? ''),
+      took: Number(result?.took) || 0,
+      count: Number(result?.count) || 0,
+      at: new Date().toISOString(),
+      hits: Array.isArray(result?.hits) ? result.hits : [],
+    })
+    while (recentSearches.size > RECENT_SEARCH_LIMIT) {
+      const oldest = recentSearches.keys().next().value
+      if (oldest === undefined) break
+      recentSearches.delete(oldest)
+    }
+    return id
+  }
+  function retainedSearch(id) {
+    const key = String(id ?? '').trim()
+    return key ? recentSearches.get(key) ?? null : null
+  }
 
   /**
    * 本次生效的 OCR 后端覆盖。
@@ -718,6 +745,7 @@ export function createLibraryController(options) {
           backfilled: backfill.updated,
           seconds: summary.seconds,
         },
+        ...summary.bib && typeof summary.bib === 'object' ? { bib: summary.bib } : {},
       })
       counters.syncs += 1
       if (!stopped) clearInterrupted()
@@ -834,6 +862,8 @@ export function createLibraryController(options) {
     runStart,
     startCheck,
     runSearch,
+    retainSearch,
+    retainedSearch,
     get busy() {
       return slot.busy
     },
@@ -1004,6 +1034,15 @@ export function formatStatus(controller) {
       + '（未索引 ' + notIndexed + ' + 待 OCR ' + pendingOcrDocs + '）；待 OCR ' + stats.pendingPages + ' 页'
       + '（已处理 ' + stats.donePages + ' 页）',
     '镜像：02Literature 已镜像 ' + mirrorDocs + ' 篇' + (remaining > mirrorDocs ? '，还差 ' + (remaining - mirrorDocs) + ' 篇待镜像' : ''),
+    '引用库：' + (() => {
+      const bib = current.bib && typeof current.bib === 'object' ? current.bib : null
+      if (!bib) return '尚未导出（同步时自动生成 03Reference/library.bib）'
+      if (bib.ok === false) return '导出失败：' + String(bib.error || bib.skipped || '未知原因')
+      const count = Number(bib.entries) > 0 ? Number(bib.entries) + ' 条' : '无条目'
+      const at = bib.updatedAt ? '，更新于 ' + String(bib.updatedAt) : ''
+      const missing = Number(bib.missingCites) > 0 ? '，' + Number(bib.missingCites) + ' 条 citekey 未匹配' : ''
+      return '03Reference/library.bib · ' + count + at + missing
+    })(),
     '当前：' + describeProgress(progress, controller.busy),
     '触发：文件事件驱动' + (controller.settings.autoSyncOnStart ? '，加载时补跑一次' : '，加载时不补跑') + '；累计事件 ' + controller.counters.events + ' 次',
   ]
@@ -1033,6 +1072,178 @@ function makeTool(definition) {
   }
 }
 
+/**
+ * `lit_search` 的结构化输出值：模型看到的是 render 出来的文本，客户端卡片读
+ * presentationMeta；两者同源，不会出现"卡片和文本对不上"。
+ * 所有字段都做数值/字符串收敛：工具输出要过 JSON Schema 校验，不能出现 null。
+ */
+export function litSearchValue(result, searchId) {
+  const hits = Array.isArray(result?.hits) ? result.hits : []
+  return {
+    searchId: String(searchId ?? ''),
+    query: String(result?.query ?? ''),
+    took: Number(result?.took) || 0,
+    count: Number(result?.count) || 0,
+    model: String(result?.model ?? ''),
+    dim: Number(result?.dim) || 0,
+    error: result?.ok === false ? String(result?.error || '未知原因') : '',
+    hits: hits.map(hit => ({
+      rank: Number(hit?.rank) || 0,
+      score: Number(hit?.score) || 0,
+      docId: String(hit?.docId ?? ''),
+      notePath: String(hit?.notePath ?? ''),
+      page: Number(hit?.page) || 0,
+      heading: String(hit?.heading ?? ''),
+      title: String(hit?.title ?? ''),
+      citekey: String(hit?.citekey ?? ''),
+      citation: String(hit?.citation ?? ''),
+      text: String(hit?.text ?? '').replace(/\s+/g, ' ').slice(0, 320),
+    })),
+  }
+}
+
+/** 模型可见文本：与旧版 lit_search 逐字一致（rank / citation / 章节 / 320 字正文）。 */
+export function litSearchText(value) {
+  const source = value && typeof value === 'object' ? value : {}
+  if (source.error) return '检索失败：' + source.error
+  const hits = Array.isArray(source.hits) ? source.hits : []
+  if (hits.length === 0) return '没有命中。索引 ' + (Number(source.count) || 0) + ' 块，可换关键词再试。'
+  const rows = hits.map(hit => [
+    hit.rank + '. ' + hit.citation,
+    hit.heading ? '   章节：' + hit.heading : '',
+    '   ' + hit.text,
+  ].filter(Boolean).join('\n'))
+  return '命中 ' + hits.length + ' 条（索引 ' + (Number(source.count) || 0) + ' 块，耗时 ' + source.took + 's）：\n\n' + rows.join('\n\n')
+}
+
+/** 工具展示 meta：客户端卡片/侧边栏用；摘录截到 240 字，控制日志体积。 */
+export function litSearchMeta(value) {
+  const source = value && typeof value === 'object' ? value : {}
+  return {
+    searchId: String(source.searchId ?? ''),
+    query: String(source.query ?? ''),
+    took: Number(source.took) || 0,
+    count: Number(source.count) || 0,
+    hits: (Array.isArray(source.hits) ? source.hits : []).map(hit => ({
+      rank: Number(hit?.rank) || 0,
+      docId: String(hit?.docId ?? ''),
+      notePath: String(hit?.notePath ?? ''),
+      page: Number(hit?.page) || 0,
+      heading: String(hit?.heading ?? ''),
+      title: String(hit?.title ?? ''),
+      citekey: String(hit?.citekey ?? ''),
+      citation: String(hit?.citation ?? ''),
+      snippet: String(hit?.text ?? '').slice(0, 240),
+    })),
+  }
+}
+
+/** `lit_search` 的结构化工具定义（output.presentationMeta 驱动聊天引用卡片）。 */
+export function makeLitSearchTool(controller) {
+  const description = '在本地文献向量库里检索，返回可直接引用的片段（含笔记链接、页码、citekey）。用于回答"我库里哪篇讲了…"这类问题，绝不编造引文。'
+  const parameters = {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: '检索问题或关键词，中英文均可。' },
+      top: { type: 'number', description: '返回条数，默认 8。' },
+      doc_id: { type: 'string', description: '限定只在这篇文献内检索（Zotero 附件 key）。' },
+    },
+    required: ['query'],
+  }
+  const hitSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['rank', 'score', 'docId', 'notePath', 'page', 'heading', 'title', 'citekey', 'citation', 'text'],
+    properties: {
+      rank: { type: 'number' },
+      score: { type: 'number' },
+      docId: { type: 'string' },
+      notePath: { type: 'string' },
+      page: { type: 'number' },
+      heading: { type: 'string' },
+      title: { type: 'string' },
+      citekey: { type: 'string' },
+      citation: { type: 'string' },
+      text: { type: 'string' },
+    },
+  }
+  return {
+    name: 'lit_search',
+    description,
+    parameters,
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['searchId', 'query', 'took', 'count', 'error', 'hits'],
+        properties: {
+          searchId: { type: 'string' },
+          query: { type: 'string' },
+          took: { type: 'number' },
+          count: { type: 'number' },
+          model: { type: 'string' },
+          dim: { type: 'number' },
+          error: { type: 'string' },
+          hits: { type: 'array', items: hitSchema },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: litSearchText(value) }],
+      presentationMeta: (_args, value) => litSearchMeta(value),
+    },
+    async execute(args) {
+      const input = args && typeof args === 'object' ? args : {}
+      let result
+      try {
+        result = await controller.runSearch({ query: input.query, top: input.top, docId: input.doc_id })
+      } catch (error) {
+        result = { ok: false, error: String(error?.message || error) }
+      }
+      const searchId = result?.ok ? (controller.retainSearch?.(result) || '') : ''
+      return litSearchValue(result, searchId)
+    },
+  }
+}
+
+/**
+ * 注册 `lit_search`：优先结构化（带 presentationMeta → 聊天引用卡片）；
+ * 老 DSH 不支持 presentationMeta 时退回字符串工具，保证检索永远可用。
+ */
+function registerLitSearchTool(controller, tools) {
+  try {
+    return tools.register(makeLitSearchTool(controller))
+  } catch {
+    return tools.register(makeTool({
+      name: 'lit_search',
+      description: makeLitSearchTool(controller).description,
+      parameters: makeLitSearchTool(controller).parameters,
+      async execute(args) {
+        const input = args && typeof args === 'object' ? args : {}
+        let result
+        try {
+          result = await controller.runSearch({ query: input.query, top: input.top, docId: input.doc_id })
+        } catch (error) {
+          result = { ok: false, error: String(error?.message || error) }
+        }
+        const searchId = result?.ok ? (controller.retainSearch?.(result) || '') : ''
+        return litSearchText(litSearchValue(result, searchId))
+      },
+    }))
+  }
+}
+
+/** 同步结果里的 BibTeX 摘要文案（/obsidian sync、lit_sync、状态里共用）。 */
+export function describeBibSummary(bib) {
+  if (!bib || typeof bib !== 'object') return ''
+  if (bib.disabled) return 'BibTeX 已关闭'
+  if (bib.skipped === 'dry-run') return 'BibTeX 待导出（dry-run，未写盘）'
+  if (bib.skipped === 'stopped') return 'BibTeX 本轮跳过（任务被停止）'
+  if (bib.ok === false) return 'BibTeX 失败：' + (bib.error || bib.skipped || '未知原因')
+  const size = bib.entries ? Number(bib.entries) + ' 条' : '—'
+  const missing = Number(bib.missingCites) > 0 ? '，' + Number(bib.missingCites) + ' 条 citekey 未匹配' : ''
+  if (bib.skipped === 'unchanged') return 'BibTeX 无变化（' + size + '）'
+  return 'BibTeX 已更新（' + size + missing + '）'
+}
+
 /** 注册 `lit_*` 工具与 `/obsidian` 命令，返回统一清理函数。 */
 export function registerLibrary(controller, ctx) {
   const disposers = []
@@ -1042,30 +1253,7 @@ export function registerLibrary(controller, ctx) {
   }
 
   if (tools && typeof tools.register === 'function') {
-    push(tools.register(makeTool({
-      name: 'lit_search',
-      description: '在本地文献向量库里检索，返回可直接引用的片段（含笔记链接、页码、citekey）。用于回答"我库里哪篇讲了…"这类问题，绝不编造引文。',
-      parameters: {
-        type: 'object',
-        properties: {
-          query: { type: 'string', description: '检索问题或关键词，中英文均可。' },
-          top: { type: 'number', description: '返回条数，默认 8。' },
-          doc_id: { type: 'string', description: '限定只在这篇文献内检索（Zotero 附件 key）。' },
-        },
-        required: ['query'],
-      },
-      async execute(args) {
-        const result = await controller.runSearch({ query: args.query, top: args.top, docId: args.doc_id })
-        if (!result?.ok) return '检索失败：' + (result?.error || '未知原因')
-        if (!result.hits?.length) return '没有命中。索引 ' + result.count + ' 块，可换关键词再试。'
-        const rows = result.hits.map(hit => [
-          hit.rank + '. ' + hit.citation,
-          hit.heading ? '   章节：' + hit.heading : '',
-          '   ' + String(hit.text).replace(/\s+/g, ' ').slice(0, 320),
-        ].filter(Boolean).join('\n'))
-        return '命中 ' + result.hits.length + ' 条（索引 ' + result.count + ' 块，耗时 ' + result.took + 's）：\n\n' + rows.join('\n\n')
-      },
-    })))
+    push(registerLitSearchTool(controller, tools))
 
     push(tools.register(makeTool({
       name: 'lit_index',
@@ -1111,6 +1299,7 @@ export function registerLibrary(controller, ctx) {
         return bullet([
           '扫描 ' + result.total + ' 条，写入/更新 ' + result.mirrored + ' 条，未变 ' + result.unchanged + ' 条，跳过 ' + result.skipped + ' 条，失败 ' + result.failed + ' 条',
           '移入 .trash 的文件 ' + result.trashed + ' 个',
+          describeBibSummary(result.bib),
           result.indexed ? '随后索引：处理 ' + result.indexed.processed + ' 篇 / 新增 ' + result.indexed.chunks + ' 块' : '未触发索引',
           result.errors?.length ? '失败明细：' + result.errors.slice(0, 5).map(item => item.docId + ' ' + item.error).join('；') : '',
         ])
@@ -1363,7 +1552,9 @@ async function runSubcommand(controller, sub, arg, raw = '', invocation = null) 
     }
     case 'sync': {
       const result = await controller.runSync({ force: arg.includes('force') })
-      return ok(result?.ok === false ? '同步失败：' + (result.error || '') : '同步完成：写入/更新 ' + result.mirrored + ' 条，失败 ' + result.failed + ' 条')
+      if (result?.ok === false) return ok('同步失败：' + (result.error || ''))
+      const bib = describeBibSummary(result.bib)
+      return ok('同步完成：写入/更新 ' + result.mirrored + ' 条，失败 ' + result.failed + ' 条' + (bib ? '；' + bib : ''))
     }
     case 'index': {
       const result = await controller.runIndex({ force: arg.includes('force') })

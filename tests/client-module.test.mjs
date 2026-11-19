@@ -32,7 +32,7 @@ const FakeReact = {
  * would eventually receive.
  */
 function makeCtx(options = {}) {
-  const calls = { tabs: [], slots: [], locales: [] }
+  const calls = { tabs: [], slots: [], locales: [], resources: [], tabTypes: [] }
   const disposers = []
   const services = {}
 
@@ -82,6 +82,24 @@ function makeCtx(options = {}) {
         calls.tabs.push(descriptor)
         return () => {}
       },
+    }
+  }
+  if (options.citationServices === true) {
+    services.resources = {
+      register(provider) {
+        calls.resources.push(provider)
+        return () => {}
+      },
+    }
+    services.sidebarRightTabs = {
+      register(descriptor) {
+        calls.tabTypes.push(descriptor)
+        return () => {}
+      },
+    }
+    services.sidebarRight = {
+      openResourceIn() { calls.opened = (calls.opened || 0) + 1 },
+      openResource() {},
     }
   }
   return { ctx, calls, disposers }
@@ -157,9 +175,11 @@ test('factory hands back { inject, apply } and registers both surfaces', () => {
   assert.equal(typeof tab.component, 'function')
 
   // 2) plugin settings page registered on the plugin-config slot
-  assert.equal(calls.slots.length, 1)
-  const slot = calls.slots[0]
-  assert.equal(slot.name, 'plugins.bundle.config')
+  assert.deepEqual(
+    calls.slots.map(item => item.name).sort(),
+    ['plugins.bundle.config', 'sidebar.right.pane.tab', 'tool.call.toolview'],
+  )
+  const slot = calls.slots.find(item => item.name === 'plugins.bundle.config')
   assert.equal(slot.meta.key, pkg.name)
   assert.equal(slot.meta.locale, NS)
   assert.equal(typeof slot.component, 'function')
@@ -219,7 +239,11 @@ test('apply survives a host without betterSidebar', () => {
   const { ctx, calls } = makeCtx({ sidebar: false })
   assert.doesNotThrow(() => module.apply(ctx))
   assert.equal(calls.tabs.length, 0)
-  assert.equal(calls.slots.length, 1, 'the settings page does not depend on better-sidebar')
+  assert.deepEqual(
+    calls.slots.map(item => item.name).sort(),
+    ['plugins.bundle.config', 'sidebar.right.pane.tab', 'tool.call.toolview'],
+    'settings/citation slots do not depend on better-sidebar',
+  )
 })
 
 test('fmtEta(null)=— 且趋势/动作摘要纯函数行为正确', () => {
@@ -293,4 +317,60 @@ test('client 文案与趋势指标：OCR 页数趋势 / 未运行提示 / Zotero
   assert.match(zh['zoteroDiag.missing'], /未就绪/)
   assert.equal(typeof en['trend.title'], 'string')
   assert.equal(typeof en['ocr.notRunning'], 'string')
+})
+
+test('文献引用 UI：右侧栏资源类型 + 聊天工具卡片 + 引用地址纯函数', () => {
+  const spec = loadClientModule(readClient())
+  const module = spec.factory((id) => {
+    if (id === 'react') return FakeReact
+    throw new Error('unexpected require: ' + id)
+  })
+  const { ctx, calls } = makeCtx({ citationServices: true })
+  const cleanup = module.apply(ctx)
+
+  // 1) 资源 provider：obsidian-citation 协议
+  assert.equal(calls.resources.length, 1)
+  const provider = calls.resources[0]
+  assert.equal(provider.protocol, 'obsidian-citation')
+  assert.equal(typeof provider.open, 'function')
+
+  // 2) 右侧栏标签类型：地址模式 + 可打开判断 + 标题
+  assert.equal(calls.tabTypes.length, 1)
+  const tabType = calls.tabTypes[0]
+  assert.match(tabType.id, /citation/)
+  assert.equal(tabType.kind, 'obsidian-citation')
+  assert.deepEqual(tabType.patterns, ['dsh-resource://obsidian-citation/**'])
+  assert.equal(tabType.priority, 'builtin')
+  assert.equal(typeof tabType.canOpen, 'function')
+  assert.equal(typeof tabType.title, 'function')
+
+  // 3) 标签体挂到 pane.tab，聊天卡片挂到 tool.call.toolview（key=lit_search）
+  const paneSlot = calls.slots.find(item => item.name === 'sidebar.right.pane.tab')
+  assert.ok(paneSlot, '应注册右侧栏标签体')
+  assert.equal(typeof paneSlot.component, 'function')
+  const toolSlot = calls.slots.find(item => item.name === 'tool.call.toolview')
+  assert.ok(toolSlot, '应注册 lit_search 工具卡片')
+  assert.equal(toolSlot.meta.key, 'lit_search')
+  assert.equal(typeof toolSlot.component, 'function')
+
+  // 4) 地址纯函数：生成 / 解析 / 短标题
+  const helpers = module.__test
+  const address = helpers.citationAddress('abc12345', 2)
+  assert.equal(address, 'dsh-resource://obsidian-citation/search/abc12345/2')
+  assert.deepEqual(helpers.parseCitationAddress(address), { searchId: 'abc12345', index: 2 })
+  assert.deepEqual(helpers.parseCitationAddress('dsh-resource://obsidian-citation/search/abc12345'), { searchId: 'abc12345', index: null })
+  assert.equal(helpers.parseCitationAddress('dsh-resource://other/x'), null)
+  assert.equal(helpers.parseCitationAddress('nonsense'), null)
+  assert.equal(helpers.citationAddress('', 0), '')
+  assert.equal(helpers.citationShortTitle('02Literature/808/Clutter/马 - 2022 - 海杂波.md'), '马 - 2022 - 海杂波')
+
+  // 5) 文案齐全（中英各一份，避免界面出现裸 key）
+  const zh = calls.locales[0].dict.zh
+  const en = calls.locales[0].dict.en
+  for (const key of ['cite.tab', 'cite.tool.title', 'cite.tool.summary', 'cite.tool.openAll', 'cite.expired', 'cite.copyPath', 'bib.line', 'bib.none', 'field.syncBib']) {
+    assert.equal(typeof zh[key], 'string', 'zh missing ' + key)
+    assert.equal(typeof en[key], 'string', 'en missing ' + key)
+  }
+
+  assert.doesNotThrow(() => cleanup())
 })

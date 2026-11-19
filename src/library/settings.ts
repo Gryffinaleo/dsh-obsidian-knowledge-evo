@@ -36,6 +36,9 @@ export const LIBRARY_DEFAULTS = Object.freeze({
   chunkChars: 900,
   embedBatch: 8,
   debounceMs: 5000,
+  // 同步时把 Zotero 全库导出成 03Reference/library.bib（citekey 与笔记一致）。
+  // 关掉后 bib 保持现状、不再更新；其它 *.bib 文件永不触碰。
+  syncBib: true,
   // 启动时不自动补跑同步/索引：DSH 打开就自动开任务会让人措手不及，
   // 也可能在用户没打算用文献库时占用 MinerU 额度。需要时点「开始/继续任务」。
   autoSyncOnStart: false,
@@ -349,6 +352,7 @@ function resolveLocalSettings(raw, env, withOverride) {
     chunkChars: pickInteger([local.chunkChars, override.chunkChars], LIBRARY_DEFAULTS.chunkChars, 300, 4000),
     embedBatch: pickInteger([local.embedBatch, override.embedBatch], LIBRARY_DEFAULTS.embedBatch, 1, 64),
     debounceMs: pickInteger([local.debounceMs, override.debounceMs], LIBRARY_DEFAULTS.debounceMs, 500, 600000),
+    syncBib: pickBoolean([local.syncBib, override.syncBib], LIBRARY_DEFAULTS.syncBib),
     autoSyncOnStart: pickBoolean([local.autoSyncOnStart, override.autoSyncOnStart], LIBRARY_DEFAULTS.autoSyncOnStart),
     // OCR 后端：auto/ollama/mineru。Token 只从界面覆盖或环境变量读，卡片配置不回写密钥。
     ocrProvider: pickEnum([local.ocrProvider, override.ocrProvider], OCR_PROVIDERS, LIBRARY_DEFAULTS.ocrProvider),
@@ -401,6 +405,7 @@ export const Config = settingsConfig(
       chunkChars: resolved.chunkChars,
       embedBatch: resolved.embedBatch,
       debounceMs: resolved.debounceMs,
+      syncBib: resolved.syncBib,
       autoSyncOnStart: resolved.autoSyncOnStart,
       ocrProvider: resolved.ocrProvider,
       mineruBaseUrl: resolved.mineruBaseUrl,
@@ -431,6 +436,7 @@ export const Config = settingsConfig(
     chunkChars: editable('number', '分块目标字符数，300～4000，默认 900。改动后需要重建索引。'),
     embedBatch: editable('number', '嵌入请求的批量大小，默认 8。机器快、显存够可以调大。'),
     debounceMs: editable('number', 'Zotero 库文件变动后的防抖毫秒数，默认 5000。拖一次新文献通常只算一次变更。'),
+    syncBib: editable('boolean', '同步时把 Zotero 全库导出成 03Reference/library.bib（BibTeX，citekey 与笔记一致，默认开）。关掉后 bib 保持现状；其它 *.bib 文件不会被碰。'),
     autoSyncOnStart: editable('boolean', '启动 DSH 时自动补跑一次增量同步（默认关）。关闭时只在 Zotero 文件事件触发或点「开始/继续任务」时才跑，避免一打开就自动开任务。'),
     ocrProvider: editable('string', 'OCR 后端：auto（有 MinerU Token 用 MinerU，否则 Ollama）/ ollama / mineru。MinerU Token 在插件界面的「Obsidian 文献库参数」里填写，不写进这里。'),
     mineruBaseUrl: editable('string', 'MinerU 在线 API 地址，默认 https://mineru.net。纯在线调用，本插件不包含任何离线 MinerU 实现。'),

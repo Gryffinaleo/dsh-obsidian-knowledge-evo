@@ -141,6 +141,7 @@ def run(args) -> dict:
             "source": chunk.get("source") or "text",
             "title": doc.get("title") or "",
             "citekey": doc.get("citekey") or "",
+            "notePath": (doc.get("notePath") or "").strip(),
             "citation": citation_of(doc, int(chunk.get("page") or 0)),
             "text": text,
         })
