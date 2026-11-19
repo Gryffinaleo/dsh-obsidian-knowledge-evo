@@ -1626,22 +1626,42 @@
 
         var pick = function () {
           var workspace = lookupService('uiWorkspace')
-          if (!workspace || typeof workspace.pickDirectory !== 'function') {
-            setError(t('vault.pickUnavailable'))
+          if (workspace && typeof workspace.pickDirectory === 'function') {
+            setError(null)
+            setMsg(null)
+            Promise.resolve(workspace.pickDirectory()).then(function (path) {
+              if (!aliveRef.current || !path) return undefined
+              var next = String(path)
+              setInput(next)
+              setReport(null)
+              return check(next)
+            }).catch(function (cause) {
+              if (!aliveRef.current) return
+              setError(readableError(cause))
+            })
             return
           }
-          setError(null)
-          setMsg(null)
-          Promise.resolve(workspace.pickDirectory()).then(function (path) {
-            if (!aliveRef.current || !path) return undefined
-            var next = String(path)
-            setInput(next)
-            setReport(null)
-            return check(next)
-          }).catch(function (cause) {
-            if (!aliveRef.current) return
-            setError(readableError(cause))
-          })
+          // 退路：直接用 host 目录选择器的 client 服务（不同 DSH 版本暴露方式不同）。
+          var picker = lookupService('directoryPicker')
+          if (picker && typeof picker.pick === 'function') {
+            setError(null)
+            setMsg(null)
+            Promise.resolve(picker.pick()).then(function (result) {
+              if (!aliveRef.current) return undefined
+              if (!result || result.ok !== true) {
+                throw new Error(result && result.error ? String(result.error.message || result.error.code || '目录选择失败') : '目录选择已取消')
+              }
+              var next = String(result.value)
+              setInput(next)
+              setReport(null)
+              return check(next)
+            }).catch(function (cause) {
+              if (!aliveRef.current) return
+              setError(readableError(cause))
+            })
+            return
+          }
+          setError(t('vault.pickUnavailable'))
         }
 
         var save = function () {
