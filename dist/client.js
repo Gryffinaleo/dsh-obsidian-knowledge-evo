@@ -2538,27 +2538,31 @@
             }
 
             if (ctx.slots && typeof ctx.slots.inject === 'function') {
-              var offPane = ctx.slots.inject('sidebar.right.pane.tab', function () {
-                return ctx.slots.register({ name: 'sidebar.right.pane.tab', key: CITATION_TAB_ID, locale: NS }, CitationTab)
-              })
-              addCleanup(offPane)
+              try {
+                var offPane = ctx.slots.inject('sidebar.right.pane.tab', function () {
+                  return ctx.slots.register({ name: 'sidebar.right.pane.tab', key: CITATION_TAB_ID, locale: NS }, CitationTab)
+                })
+                addCleanup(offPane)
+              } catch (error) { /* 该 slot 不可用：只丢侧栏标签体 */ }
             }
           })
         } catch (error) { /* 旧宿主：引用 UI 静默缺席 */ }
 
         // 聊天引用卡片：lit_search 的结构化 meta → 气泡卡片；点开右侧栏引用详情。
         if (ctx.slots && typeof ctx.slots.inject === 'function' && typeof ctx.slots.register === 'function') {
-          var toolviewOff = ctx.slots.inject('tool.call.toolview', function () {
-            return ctx.slots.register({
-              name: 'tool.call.toolview',
-              key: 'lit_search',
-              locale: NS,
-              inject: function (sessionId) {
-                return { openCitation: function (address) { citationOpenRef.open(sessionId, address) } }
-              }
-            }, LitSearchRow)
-          })
-          addCleanup(toolviewOff)
+          try {
+            var toolviewOff = ctx.slots.inject('tool.call.toolview', function () {
+              return ctx.slots.register({
+                name: 'tool.call.toolview',
+                key: 'lit_search',
+                locale: NS,
+                inject: function (sessionId) {
+                  return { openCitation: function (address) { citationOpenRef.open(sessionId, address) } }
+                }
+              }, LitSearchRow)
+            })
+            addCleanup(toolviewOff)
+          } catch (error) { /* 该 slot 不可用：聊天里退回通用工具行 */ }
         }
 
         // Settings page: lazily attached once the plugin-config slot exists.
