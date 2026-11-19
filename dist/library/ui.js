@@ -1027,7 +1027,7 @@ function writeUiReadyMarker(controller) {
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'ui-ready.json'), JSON.stringify({
       at: new Date().toISOString(),
-      routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS],
+      routes: [ROUTE_STATE, ROUTE_ACT, ROUTE_SETTINGS, ROUTE_MODELS, ROUTE_VAULT_CHECK, ROUTE_VAULT_SET],
       pid: process.pid,
       build: '2.2.21-ui',
     }, null, 2), 'utf8')
