@@ -42,7 +42,7 @@ function makeVault(root, options = {}) {
   if (opts.runtime) {
     write(join(root, '.dsh', 'runtime', 'library', 'library-state.json'),
       JSON.stringify({ docs: { A: {}, B: {} }, pendingEvents: 0 }))
-    write(join(root, '.dsh', 'runtime', 'library', 'docs.jsonl'),
+    write(join(root, '04Embedded-vector', 'docs.jsonl'),
       JSON.stringify({ docId: 'A' }) + '\n' + JSON.stringify({ docId: 'B' }) + '\n')
   }
   if (opts.index) {
@@ -66,6 +66,7 @@ test('inspectVault：完整库 → 通过，报告骨架/镜像/引用/索引/�
     assert.equal(report.stats.literatureNotes, 2)
     assert.equal(report.stats.bibEntries, 2)
     assert.equal(report.stats.runtimeState, true)
+    assert.equal(report.stats.indexedDocs, 2)
     assert.equal(report.index.model, 'bge-m3:latest')
     assert.equal(report.index.dim, 4)
     assert.equal(report.index.count, 2)

@@ -10,7 +10,7 @@
 ### 新增：插件设置页手动选择知识库 + 完整性检测（跨工作区可用）
 - 新增 `src/library/vault-check.ts`：用户在设置页指定 Obsidian 库目录时，像 Zotero 校验数据目录一样逐项检测——
   目录存在/可读、`.obsidian/` 库标志、`00Projects/01Knowledge/02Literature/03Reference/04Embedded-vector` 骨架、
-  `02Literature` 镜像笔记数、`03Reference/library.bib` 条目数、`.dsh/runtime/library` 运行期状态、
+  `02Literature` 镜像笔记数、`03Reference/*.bib` 条目数、`.dsh/runtime/library` 运行期状态、
   向量索引一致性（meta 模型/维度/块数、`vectors.f32` 字节数、`chunks.jsonl`、与当前嵌入模型是否匹配）、
   写权限、磁盘剩余空间、Zotero 数据目录。结果分 `ok / warn / error`，error 阻断保存。
 - host 新增两条路由：`vault-check`（只读检测）与 `vault-set`（先检测、通过后写进当前库的 `settings-ui.json`）。

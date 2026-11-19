@@ -193,15 +193,21 @@ export function inspectVault(candidate, options = {}) {
   if (existsSync(join(target, '01Knowledge'))) stats.knowledgeNotes = countMarkdown(join(target, '01Knowledge')).count
   if (existsSync(join(target, '00Projects'))) stats.projectNotes = countMarkdown(join(target, '00Projects')).count
 
-  // 4) 引用库：citation 的兜底来源。
-  const bibFile = join(target, '03Reference', 'library.bib')
-  if (!existsSync(bibFile)) {
-    checks.push(check('bib', 'warn', '引用库', '缺少 03Reference/library.bib：引用/citekey 会缺失（可从 Zotero 导出补上）。'))
+  // 4) 引用库：citation 的兜底来源。约定是 03Reference/*.bib（文件名不固定）。
+  const referenceDir = join(target, '03Reference')
+  let bibFiles = []
+  try {
+    bibFiles = readdirSync(referenceDir).filter(name => /\.bib$/i.test(name)).sort()
+  } catch {
+    bibFiles = []
+  }
+  if (bibFiles.length === 0) {
+    checks.push(check('bib', 'warn', '引用库', '缺少 03Reference/*.bib：引用/citekey 会缺失（可从 Zotero 导出补上）。'))
   } else {
-    stats.bibEntries = countBibEntries(bibFile)
+    stats.bibEntries = bibFiles.reduce((sum, name) => sum + countBibEntries(join(referenceDir, name)), 0)
     checks.push(stats.bibEntries > 0
-      ? check('bib', 'ok', '引用库', 'library.bib 有 ' + stats.bibEntries + ' 条记录')
-      : check('bib', 'warn', '引用库', 'library.bib 存在但没有可解析的 @ 条目。'))
+      ? check('bib', 'ok', '引用库', bibFiles.join('、') + ' 共 ' + stats.bibEntries + ' 条记录')
+      : check('bib', 'warn', '引用库', bibFiles.join('、') + ' 存在但没有可解析的 @ 条目。'))
   }
 
   // 5) 运行期目录与状态：插件在这个库上跑过没有。
@@ -213,7 +219,7 @@ export function inspectVault(candidate, options = {}) {
     const state = readJson(join(libraryDir, 'library-state.json'))
     const docs = state && state.docs && typeof state.docs === 'object' ? Object.keys(state.docs).length : 0
     stats.runtimeState = state !== null
-    stats.indexedDocs = readDocsCount(libraryDir)
+    stats.indexedDocs = readDocsCount(join(target, '04Embedded-vector'))
     if (state === null) {
       checks.push(check('state', 'warn', '镜像状态', '没有可读的 library-state.json：可能还没同步过，或状态文件损坏。'))
     } else {
