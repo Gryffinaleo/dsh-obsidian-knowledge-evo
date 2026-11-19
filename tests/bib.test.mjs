@@ -147,9 +147,10 @@ test('syncBibtex：指纹未变且文件在时跳过；force 强制重导', asyn
     writeFileSync(join(vault, '03Reference', BIB_FILENAME), SAMPLE_BIB)
     const reader = fakeReader(rows)
     const skipped = await syncBibtex({
-      reader, vault, refs, fingerprint, previous: { refsHash: fingerprint, entries: 2 }, docs: {},
+      reader, vault, refs, fingerprint, previous: { refsHash: fingerprint, entries: 2 }, docs: { A: { citekey: '' }, B: { citekey: 'wu2025seeing' } },
     })
     assert.equal(skipped.skipped, 'unchanged')
+    assert.equal(skipped.notesWithoutCitekey, 1, '跳过大小时也要算出缺 citekey 的笔记数')
     assert.equal(reader.calls.export.length, 0)
     const forced = await syncBibtex({
       reader, vault, refs, fingerprint, previous: { refsHash: fingerprint, entries: 2 }, force: true, docs: {},

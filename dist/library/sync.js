@@ -133,6 +133,8 @@ export async function syncBibtex(input) {
     }
   })()
   if (!force && existing !== null && prev.refsHash === fingerprint && Number(prev.entries) > 0) {
+    // 跳过导出也把"多少篇笔记还没有 citekey"算出来：这个提醒不能因为跳过就消失。
+    const unchangedDocs = Object.values(docs ?? {})
     return {
       ok: true,
       path: relPath,
@@ -141,6 +143,8 @@ export async function syncBibtex(input) {
       bytes: Number(prev.bytes) || Buffer.byteLength(existing, 'utf8'),
       refsHash: fingerprint,
       updatedAt: prev.updatedAt ?? '',
+      missingCites: Number(prev.missingCites) || 0,
+      notesWithoutCitekey: unchangedDocs.filter(record => !String(record?.citekey ?? '').trim()).length,
       skipped: 'unchanged',
     }
   }
