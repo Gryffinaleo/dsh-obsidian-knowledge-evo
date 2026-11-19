@@ -1041,7 +1041,10 @@ export function formatStatus(controller) {
       const count = Number(bib.entries) > 0 ? Number(bib.entries) + ' 条' : '无条目'
       const at = bib.updatedAt ? '，更新于 ' + String(bib.updatedAt) : ''
       const missing = Number(bib.missingCites) > 0 ? '，' + Number(bib.missingCites) + ' 条 citekey 未匹配' : ''
-      return '03Reference/library.bib · ' + count + at + missing
+      const noKey = Number(bib.notesWithoutCitekey) > 0
+        ? '，' + Number(bib.notesWithoutCitekey) + ' 篇笔记无 citekey（装 Better BibTeX 后重建）'
+        : ''
+      return '03Reference/library.bib · ' + count + at + missing + noKey
     })(),
     '当前：' + describeProgress(progress, controller.busy),
     '触发：文件事件驱动' + (controller.settings.autoSyncOnStart ? '，加载时补跑一次' : '，加载时不补跑') + '；累计事件 ' + controller.counters.events + ' 次',
@@ -1240,8 +1243,11 @@ export function describeBibSummary(bib) {
   if (bib.ok === false) return 'BibTeX 失败：' + (bib.error || bib.skipped || '未知原因')
   const size = bib.entries ? Number(bib.entries) + ' 条' : '—'
   const missing = Number(bib.missingCites) > 0 ? '，' + Number(bib.missingCites) + ' 条 citekey 未匹配' : ''
-  if (bib.skipped === 'unchanged') return 'BibTeX 无变化（' + size + '）'
-  return 'BibTeX 已更新（' + size + missing + '）'
+  const noKey = Number(bib.notesWithoutCitekey) > 0
+    ? '，' + Number(bib.notesWithoutCitekey) + ' 篇笔记无 citekey（装 Better BibTeX 后重建）'
+    : ''
+  if (bib.skipped === 'unchanged') return 'BibTeX 无变化（' + size + noKey + '）'
+  return 'BibTeX 已更新（' + size + missing + noKey + '）'
 }
 
 /** 注册 `lit_*` 工具与 `/obsidian` 命令，返回统一清理函数。 */

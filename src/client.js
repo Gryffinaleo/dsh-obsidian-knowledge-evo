@@ -222,6 +222,7 @@
           'bib.missing': '{n} 条 citekey 未匹配（检查 Better BibTeX）',
           'bib.none': '引用库：尚未导出（下次同步时自动生成 03Reference/library.bib）',
           'bib.failed': '引用库导出失败',
+          'bib.noCitekey': '{n} 篇笔记无 citekey（装 Better BibTeX 后重建）',
           'cite.tool.title': '文献检索',
           'cite.tool.summary': '{query} · {count} 条命中 · {took}s',
           'cite.tool.empty': '没有命中，可换关键词再试。',
@@ -493,6 +494,7 @@
           'bib.missing': '{n} citekeys unmatched (check Better BibTeX)',
           'bib.none': 'Reference library: not exported yet (03Reference/library.bib appears on the next sync)',
           'bib.failed': 'Reference export failed',
+          'bib.noCitekey': '{n} notes have no citekey (install Better BibTeX)',
           'cite.tool.title': 'Literature search',
           'cite.tool.summary': '{query} · {count} hits · {took}s',
           'cite.tool.empty': 'No hits; try another query.',
@@ -1277,7 +1279,8 @@
             : fill(t('bib.line'), {
               entries: fmtNum(bibInfo.entries),
               at: String(bibInfo.updatedAt || '').slice(0, 16).replace('T', ' ')
-            }) + (num(bibInfo.missingCites) > 0 ? ' · ' + fill(t('bib.missing'), { n: fmtNum(bibInfo.missingCites) }) : ''))
+            }) + (num(bibInfo.missingCites) > 0 ? ' · ' + fill(t('bib.missing'), { n: fmtNum(bibInfo.missingCites) }) : '')
+              + (num(bibInfo.notesWithoutCitekey) > 0 ? ' · ' + fill(t('bib.noCitekey'), { n: fmtNum(bibInfo.notesWithoutCitekey) }) : ''))
           : t('bib.none')
 
         // 队列：全库/已索引/待处理/待 OCR/未镜像，这组数回答"还剩多少篇要做"。

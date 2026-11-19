@@ -95,6 +95,7 @@ test('lit_search 失败/空命中：render 文案与旧版一致，且不会去 
 test('describeBibSummary：状态/失败/关闭/无变化都有话说', () => {
   assert.equal(describeBibSummary(null), '')
   assert.match(describeBibSummary({ ok: true, entries: 417, missingCites: 2 }), /417 条.*2 条 citekey 未匹配/)
+  assert.match(describeBibSummary({ ok: true, entries: 417, missingCites: 0, notesWithoutCitekey: 300 }), /300 篇笔记无 citekey/)
   assert.match(describeBibSummary({ ok: true, entries: 417, skipped: 'unchanged' }), /无变化（417 条）/)
   assert.match(describeBibSummary({ ok: false, error: 'translator 挂了' }), /失败：translator 挂了/)
   assert.match(describeBibSummary({ disabled: true }), /已关闭/)

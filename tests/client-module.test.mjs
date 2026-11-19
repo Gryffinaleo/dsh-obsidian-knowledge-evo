@@ -367,7 +367,7 @@ test('文献引用 UI：右侧栏资源类型 + 聊天工具卡片 + 引用地�
   // 5) 文案齐全（中英各一份，避免界面出现裸 key）
   const zh = calls.locales[0].dict.zh
   const en = calls.locales[0].dict.en
-  for (const key of ['cite.tab', 'cite.tool.title', 'cite.tool.summary', 'cite.tool.openAll', 'cite.expired', 'cite.copyPath', 'bib.line', 'bib.none', 'field.syncBib']) {
+  for (const key of ['cite.tab', 'cite.tool.title', 'cite.tool.summary', 'cite.tool.openAll', 'cite.expired', 'cite.copyPath', 'bib.line', 'bib.none', 'bib.noCitekey', 'field.syncBib']) {
     assert.equal(typeof zh[key], 'string', 'zh missing ' + key)
     assert.equal(typeof en[key], 'string', 'en missing ' + key)
   }

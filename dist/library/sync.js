@@ -168,11 +168,15 @@ export async function syncBibtex(input) {
   const keys = bibEntryKeys(text)
   // 笔记里已有 citekey 但 bib 里找不到：多半是没装/没启用 Better BibTeX，
   // 键由 Zotero 现场生成。只报数量提醒，不阻断。
-  const citekeys = new Set(Object.values(docs ?? {})
+  const docsList = Object.values(docs ?? {})
+  const citekeys = new Set(docsList
     .map(record => String(record?.citekey ?? '').trim())
     .filter(Boolean))
   let missingCites = 0
   for (const key of citekeys) if (!keys.has(key)) missingCites += 1
+  // 反过来：笔记本身还没有 citekey（镜像时 extra 里没有 Citation Key）。
+  // 这种条目仍会出现在 bib 里（Zotero 现场生成键），但正文里写不出 [@citekey]。
+  const notesWithoutCitekey = docsList.filter(record => !String(record?.citekey ?? '').trim()).length
   const header = [
     '% BibTeX 由 dsh-obsidian-knowledge-evo 从 Zotero 自动导出，请勿手工编辑。',
     '% ' + now.toISOString() + ' · ' + keys.size + ' 条 · refs ' + list.length,
@@ -190,6 +194,7 @@ export async function syncBibtex(input) {
       updatedAt: now.toISOString(),
       batches: Number(exported?.batches) || 0,
       missingCites,
+      notesWithoutCitekey,
       changed: written.changed,
     }
   } catch (error) {

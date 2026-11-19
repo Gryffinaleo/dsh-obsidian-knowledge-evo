@@ -128,6 +128,7 @@ test('syncLibrary：镜像完自动导出 bib（含头注释 / state.bib / citek
     assert.equal(bib.entries, 2)
     assert.equal(bib.path, '03Reference/' + BIB_FILENAME)
     assert.equal(bib.missingCites, 0)
+    assert.equal(bib.notesWithoutCitekey, 0)
     const text = readFileSync(join(vault, '03Reference', BIB_FILENAME), 'utf8')
     assert.match(text, /^% BibTeX 由 dsh-obsidian-knowledge-evo/)
     assert.match(text, /@article\{wu2025seeing,/)
